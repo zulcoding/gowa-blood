@@ -149,6 +149,7 @@ type sidecar struct {
 	reportMu sync.Mutex
 	clientMu sync.Mutex
 	client   *whatsmeow.Client
+	gen      uint64
 }
 
 func signalWake(wake chan struct{}) {
@@ -158,10 +159,18 @@ func signalWake(wake chan struct{}) {
 	}
 }
 
-func (sc *sidecar) setClient(c *whatsmeow.Client) {
+func (sc *sidecar) setClient(gen uint64, c *whatsmeow.Client) {
 	sc.clientMu.Lock()
 	defer sc.clientMu.Unlock()
+	sc.gen = gen
 	sc.client = c
+}
+
+// isCurrent rejects callbacks from retired clients of older attempts.
+func (sc *sidecar) isCurrent(gen uint64) bool {
+	sc.clientMu.Lock()
+	defer sc.clientMu.Unlock()
+	return sc.gen == gen
 }
 
 func (sc *sidecar) currentClient() *whatsmeow.Client {
@@ -293,16 +302,45 @@ func ensurePrivateFile(path string) error {
 	return nil
 }
 
+// publishQRFile atomically replaces the QR PNG via a private temp
+// file + rename, so an existing permissive file can never be written
+// in place and observed with old permissions.
+func publishQRFile(path string, png []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.Write(png); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 // consumeQR handles one QR channel: codes expire per evt.Timeout
 // (first code ~60s, rotations ~20s), terminal events clear state and
 // remove the PNG so no stale QR is ever served or left on disk.
 func (sc *sidecar) consumeQR(ctx context.Context, qrChan <-chan whatsmeow.QRChannelItem, wake chan struct{}) {
 	// Channel closure without a terminal item must not leave stale QR.
+	succeeded := false
 	defer func() {
 		sc.state.clearQR()
 		_ = os.Remove(sc.cfg.qrPNGPath)
 		sc.reportStatus(ctx)
-		signalWake(wake)
+		if !succeeded {
+			signalWake(wake)
+		}
 	}()
 	for {
 		var evt whatsmeow.QRChannelItem
@@ -325,13 +363,14 @@ func (sc *sidecar) consumeQR(ctx context.Context, qrChan <-chan whatsmeow.QRChan
 			png, err := qrcode.Encode(evt.Code, qrcode.Medium, 512)
 			if err != nil {
 				log.Printf("qr encode: %v", err)
-			} else if err := os.WriteFile(sc.cfg.qrPNGPath, png, 0o600); err != nil {
-				log.Printf("write qr png: %v", err)
-			} else {
-				chmod600(sc.cfg.qrPNGPath)
+			} else if err := publishQRFile(sc.cfg.qrPNGPath, png); err != nil {
+				// Fail closed: never leave a possibly-permissive QR.
+				_ = os.Remove(sc.cfg.qrPNGPath)
+				log.Printf("publish qr png: %v", err)
 			}
 			log.Printf("qr code ready ttl=%s (scan with sacrificial number only), png=%s", ttl, sc.cfg.qrPNGPath)
 		case "success":
+			succeeded = true
 			sc.state.clearQR()
 			_ = os.Remove(sc.cfg.qrPNGPath)
 			log.Printf("qr pairing success")
@@ -387,7 +426,7 @@ func main() {
 	// (ErrDeviceDeleted); retiring the whole client per attempt avoids
 	// both. Wake is scoped to the attempt so a stale wake from a failed
 	// attempt can never abort the next healthy one.
-	makeClient := func(wake chan struct{}) (*whatsmeow.Client, error) {
+	makeClient := func(gen uint64, wake chan struct{}) (*whatsmeow.Client, error) {
 		deviceStore, err := container.GetFirstDevice(ctx)
 		if err != nil {
 			return nil, err
@@ -396,10 +435,10 @@ func main() {
 			deviceStore = container.NewDevice()
 		}
 		client := whatsmeow.NewClient(deviceStore, waLog.Stdout("Client", "INFO", true))
-		client.EnableAutoReconnect = true
-		// InitialAutoReconnect stays false: whatsmeow returns nil and
-		// skips background reconnect for an unpaired store, stranding
-		// QR pairing after one dial failure. Supervisor owns retries.
+		// Supervisor is the SINGLE reconnect owner (incl. the 515
+		// post-pair restart): whatsmeow auto-reconnect would race the
+		// replacement client with a retired client's delayed reconnect.
+		client.EnableAutoReconnect = false
 		client.InitialAutoReconnect = false
 		if proxy := os.Getenv("SIDECAR_PROXY"); proxy != "" {
 			if err := client.SetProxyAddress(proxy); err != nil {
@@ -407,6 +446,9 @@ func main() {
 			}
 		}
 		client.AddEventHandler(func(evt interface{}) {
+			if !sc.isCurrent(gen) {
+				return // retired client callback: ignore entirely
+			}
 			switch v := evt.(type) {
 			case *events.Connected:
 				defer signalWake(wake)
@@ -451,9 +493,11 @@ func main() {
 	// that, wait for a wake (disconnect/logout) and start over fresh.
 	go func() {
 		backoff := 5 * time.Second
+		var gen uint64
 		for {
+			gen++
 			wake := make(chan struct{}, 1)
-			client, err := makeClient(wake)
+			client, err := makeClient(gen, wake)
 			if err != nil {
 				log.Printf("make client: %v (retry in %s)", err, backoff)
 				select {
@@ -463,7 +507,7 @@ func main() {
 				}
 				continue
 			}
-			sc.setClient(client)
+			sc.setClient(gen, client)
 			attemptCtx, cancelAttempt := context.WithCancel(ctx)
 			if client.Store.ID == nil {
 				qrChan, err := client.GetQRChannel(attemptCtx)

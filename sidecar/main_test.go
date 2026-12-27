@@ -183,3 +183,42 @@ func TestLoggedInMaskedByTransport(t *testing.T) {
 		t.Error("transport drop must clear logged_in")
 	}
 }
+
+func TestGenerationGuard(t *testing.T) {
+	sc := testSidecar("http://127.0.0.1:1")
+	sc.setClient(1, nil)
+	if !sc.isCurrent(1) {
+		t.Error("gen1 should be current")
+	}
+	sc.setClient(2, nil)
+	if sc.isCurrent(1) {
+		t.Error("retired gen1 must be rejected")
+	}
+	if !sc.isCurrent(2) {
+		t.Error("gen2 should be current")
+	}
+}
+
+func TestPublishQRFilePrivateAtomic(t *testing.T) {
+	path := t.TempDir() + "/qr.png"
+	if err := os.WriteFile(path, []byte("old"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishQRFile(path, []byte("newpng")); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %o, want 600", fi.Mode().Perm())
+	}
+	b, _ := os.ReadFile(path)
+	if string(b) != "newpng" {
+		t.Errorf("content = %q", b)
+	}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Error("temp file left behind")
+	}
+}
