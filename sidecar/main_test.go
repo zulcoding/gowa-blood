@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 )
@@ -143,5 +144,42 @@ func TestLogoutClearsJID(t *testing.T) {
 	s.setConn(false, false, "-")
 	if snap := s.snapshot(); snap.JID != "" || snap.LoggedIn || snap.Connected {
 		t.Errorf("after logout = %+v", snap)
+	}
+}
+
+func TestEnsurePrivateFile(t *testing.T) {
+	path := t.TempDir() + "/session.db"
+	if err := ensurePrivateFile(path); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %o, want 600", fi.Mode().Perm())
+	}
+	// Existing world-readable file gets tightened.
+	if err := os.Chmod(path, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensurePrivateFile(path); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ = os.Stat(path)
+	if fi.Mode().Perm()&0o077 != 0 {
+		t.Errorf("mode after = %o", fi.Mode().Perm())
+	}
+}
+
+func TestLoggedInMaskedByTransport(t *testing.T) {
+	s := &state{}
+	s.setConn(true, true, "6280000000000@s.whatsapp.net")
+	if !s.snapshot().LoggedIn {
+		t.Error("connected+auth should report logged_in")
+	}
+	s.setConnected(false)
+	if s.snapshot().LoggedIn {
+		t.Error("transport drop must clear logged_in")
 	}
 }
