@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -241,6 +242,12 @@ func chmod600(path string) {
 // (first code ~60s, rotations ~20s), terminal events clear state and
 // remove the PNG so no stale QR is ever served or left on disk.
 func (sc *sidecar) consumeQR(ctx context.Context, qrChan <-chan whatsmeow.QRChannelItem) {
+	// Channel closure without a terminal item must not leave stale QR.
+	defer func() {
+		sc.state.clearQR()
+		_ = os.Remove(sc.cfg.qrPNGPath)
+		sc.reportStatus(ctx)
+	}()
 	for evt := range qrChan {
 		switch evt.Event {
 		case "code":
@@ -288,8 +295,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Pre-create the session DB 0600 and escape URI metacharacters so
+	// the DSN opens exactly this literal path (a raw %20 in the path
+	// would otherwise decode to a different, world-readable file).
+	if f, err := os.OpenFile(cfg.dbPath, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		_ = f.Close()
+		chmod600(cfg.dbPath)
+	}
+	dsnPath := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23").Replace(cfg.dbPath)
 	container, err := sqlstore.New(ctx, "sqlite3",
-		"file:"+cfg.dbPath+"?_foreign_keys=on",
+		"file:"+dsnPath+"?_foreign_keys=on",
 		waLog.Stdout("DB", "INFO", true))
 	if err != nil {
 		log.Fatalf("open session store: %v", err)
@@ -304,7 +319,11 @@ func main() {
 	client := whatsmeow.NewClient(deviceStore, waLog.Stdout("Client", "INFO", true))
 	// whatsmeow reconnects automatically with backoff; we only report state.
 	client.EnableAutoReconnect = true
-	client.InitialAutoReconnect = true
+	// InitialAutoReconnect stays false: whatsmeow returns nil and skips
+	// its background reconnect for an unpaired store, which would strand
+	// QR pairing after one dial failure. Our loop below owns retries;
+	// EnableAutoReconnect covers drops after a successful connect.
+	client.InitialAutoReconnect = false
 	if proxy := os.Getenv("SIDECAR_PROXY"); proxy != "" {
 		if err := client.SetProxyAddress(proxy); err != nil {
 			log.Fatalf("set proxy: %v", err)
@@ -321,8 +340,7 @@ func main() {
 			sc.state.setConn(true, client.IsLoggedIn(), jid)
 			log.Printf("connected jid=%s", jid)
 		case *events.Disconnected:
-			// Session may still be valid; logged_in tracks stored session.
-			sc.state.setConn(false, client.Store.ID != nil, "")
+			sc.state.setConn(false, client.IsLoggedIn(), "")
 			log.Printf("disconnected (auto-reconnect on)")
 		case *events.LoggedOut:
 			sc.state.setConn(false, false, "-")
@@ -334,12 +352,12 @@ func main() {
 			_ = os.Remove(cfg.qrPNGPath)
 			log.Printf("pair success jid=%s", v.ID)
 		case *events.StreamReplaced:
-			sc.state.setConn(false, client.Store.ID != nil, "")
+			sc.state.setConn(false, client.IsLoggedIn(), "")
 			log.Printf("stream replaced by another session")
 		case *events.TemporaryBan:
 			log.Printf("temporary ban code=%v expire=%v", v.Code, v.Expire)
 		case *events.ConnectFailure:
-			sc.state.setConn(false, client.Store.ID != nil, "")
+			sc.state.setConn(false, client.IsLoggedIn(), "")
 			log.Printf("connect failure reason=%v message=%s", v.Reason, v.Message)
 		default:
 			// Message/receipt/etc handling is slice 3; log type only, no content.
@@ -370,7 +388,7 @@ func main() {
 				return
 			}
 			log.Printf("connect: %v (retry in %s)", err, backoff)
-			sc.state.setConn(false, client.Store.ID != nil, "")
+			sc.state.setConn(false, client.IsLoggedIn(), "")
 			sc.state.clearQR()
 			_ = os.Remove(cfg.qrPNGPath)
 			sc.reportStatus(ctx)
@@ -394,7 +412,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				sc.state.setConn(client.IsConnected(), client.IsLoggedIn() || client.Store.ID != nil, "")
+				sc.state.setConn(client.IsConnected(), client.IsLoggedIn(), "")
 				sc.reportStatus(ctx)
 			}
 		}
@@ -406,6 +424,7 @@ func main() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+		_ = os.Remove(cfg.qrPNGPath)
 		client.Disconnect()
 	}()
 	log.Printf("sidecar listening on %s (loopback), blood=%s db=%s", cfg.listen, cfg.bloodURL, cfg.dbPath)
