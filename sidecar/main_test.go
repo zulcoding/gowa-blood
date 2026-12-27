@@ -222,3 +222,21 @@ func TestPublishQRFilePrivateAtomic(t *testing.T) {
 		t.Error("temp file left behind")
 	}
 }
+
+func TestRetireInvalidatesGeneration(t *testing.T) {
+	sc := testSidecar("http://127.0.0.1:1")
+	sc.setClient(7, nil)
+	sc.retire(7)
+	if sc.isCurrent(7) {
+		t.Error("retired generation must not be current during backoff")
+	}
+	ran := false
+	if sc.withCurrent(7, func() { ran = true }) || ran {
+		t.Error("retired callback must not mutate state")
+	}
+	sc.setClient(8, nil)
+	sc.retire(7) // stale retire must not kill current
+	if !sc.isCurrent(8) {
+		t.Error("stale retire killed current generation")
+	}
+}

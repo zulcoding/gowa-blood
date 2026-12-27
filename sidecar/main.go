@@ -173,6 +173,29 @@ func (sc *sidecar) isCurrent(gen uint64) bool {
 	return sc.gen == gen
 }
 
+// retire invalidates a generation immediately (before backoff), so a
+// delayed callback from that client can never mutate state again.
+func (sc *sidecar) retire(gen uint64) {
+	sc.clientMu.Lock()
+	defer sc.clientMu.Unlock()
+	if sc.gen == gen {
+		sc.gen = 0
+		sc.client = nil
+	}
+}
+
+// withCurrent runs fn under clientMu iff gen is still current, making
+// validation + state mutation atomic against retire().
+func (sc *sidecar) withCurrent(gen uint64, fn func()) bool {
+	sc.clientMu.Lock()
+	defer sc.clientMu.Unlock()
+	if sc.gen != gen {
+		return false
+	}
+	fn()
+	return true
+}
+
 func (sc *sidecar) currentClient() *whatsmeow.Client {
 	sc.clientMu.Lock()
 	defer sc.clientMu.Unlock()
@@ -325,7 +348,11 @@ func publishQRFile(path string, png []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // consumeQR handles one QR channel: codes expire per evt.Timeout
@@ -440,51 +467,59 @@ func main() {
 		// replacement client with a retired client's delayed reconnect.
 		client.EnableAutoReconnect = false
 		client.InitialAutoReconnect = false
+		// 515 post-pair restart is also supervisor-owned; whatsmeow
+		// emits ManualLoginReconnect instead of reconnecting itself.
+		client.DisableLoginAutoReconnect = true
 		if proxy := os.Getenv("SIDECAR_PROXY"); proxy != "" {
 			if err := client.SetProxyAddress(proxy); err != nil {
 				return nil, err
 			}
 		}
 		client.AddEventHandler(func(evt interface{}) {
-			if !sc.isCurrent(gen) {
-				return // retired client callback: ignore entirely
-			}
-			switch v := evt.(type) {
-			case *events.Connected:
-				defer signalWake(wake)
-				jid := ""
-				if client.Store.ID != nil {
-					jid = client.Store.ID.String()
+			handled := sc.withCurrent(gen, func() {
+				switch v := evt.(type) {
+				case *events.Connected:
+					defer signalWake(wake)
+					jid := ""
+					if client.Store.ID != nil {
+						jid = client.Store.ID.String()
+					}
+					sc.state.setConn(true, client.IsLoggedIn(), jid)
+					log.Printf("connected jid=%s", jid)
+				case *events.Disconnected:
+					sc.state.setConn(false, false, "")
+					signalWake(wake)
+					log.Printf("disconnected")
+				case *events.LoggedOut:
+					sc.state.setConn(false, false, "-")
+					signalWake(wake)
+					log.Printf("logged out on_connect=%v reason=%v", v.OnConnect, v.Reason)
+				case *events.PairSuccess:
+					sc.state.setConn(true, false, v.ID.String())
+					sc.state.clearQR()
+					_ = os.Remove(cfg.qrPNGPath)
+					log.Printf("pair success jid=%s", v.ID)
+				case *events.StreamReplaced:
+					sc.state.setConn(false, false, "")
+					signalWake(wake)
+					log.Printf("stream replaced by another session")
+				case *events.ManualLoginReconnect:
+					sc.state.setConn(false, false, "")
+					signalWake(wake)
+					log.Printf("manual login reconnect requested (515)")
+				case *events.TemporaryBan:
+					log.Printf("temporary ban code=%v expire=%v", v.Code, v.Expire)
+				case *events.ConnectFailure:
+					sc.state.setConn(false, false, "")
+					signalWake(wake)
+					log.Printf("connect failure reason=%v message=%s", v.Reason, v.Message)
+				default:
+					log.Printf("event %T (unhandled in slice 2)", evt)
 				}
-				sc.state.setConn(true, client.IsLoggedIn(), jid)
-				log.Printf("connected jid=%s", jid)
-			case *events.Disconnected:
-				sc.state.setConn(false, false, "")
-				signalWake(wake)
-				log.Printf("disconnected")
-			case *events.LoggedOut:
-				sc.state.setConn(false, false, "-")
-				signalWake(wake)
-				log.Printf("logged out on_connect=%v reason=%v", v.OnConnect, v.Reason)
-			case *events.PairSuccess:
-				sc.state.setConn(true, false, v.ID.String())
-				sc.state.clearQR()
-				_ = os.Remove(cfg.qrPNGPath)
-				log.Printf("pair success jid=%s", v.ID)
-			case *events.StreamReplaced:
-				sc.state.setConn(false, false, "")
-				signalWake(wake)
-				log.Printf("stream replaced by another session")
-			case *events.TemporaryBan:
-				log.Printf("temporary ban code=%v expire=%v", v.Code, v.Expire)
-			case *events.ConnectFailure:
-				sc.state.setConn(false, false, "")
-				signalWake(wake)
-				log.Printf("connect failure reason=%v message=%s", v.Reason, v.Message)
-			default:
-				log.Printf("event %T (unhandled in slice 2)", evt)
+			})
+			if handled {
+				sc.reportStatus(ctx)
 			}
-			sc.reportStatus(ctx)
 		})
 		return client, nil
 	}
@@ -523,6 +558,7 @@ func main() {
 				sc.state.setConn(false, false, "")
 				sc.reportStatus(ctx)
 				cancelAttempt()
+				sc.retire(gen)
 				client.Disconnect()
 				select {
 				case <-ctx.Done():
@@ -553,6 +589,7 @@ func main() {
 				break
 			}
 			cancelAttempt()
+			sc.retire(gen)
 			client.Disconnect()
 			select {
 			case <-ctx.Done():
