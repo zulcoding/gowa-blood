@@ -123,3 +123,25 @@ func TestConfigDefaultsLoopback(t *testing.T) {
 		t.Errorf("bloodURL = %s", cfg.bloodURL)
 	}
 }
+
+func TestValidateLoopback(t *testing.T) {
+	for _, ok := range []string{"127.0.0.1:18121", "localhost:18121", "[::1]:18121"} {
+		if err := validateLoopback(ok); err != nil {
+			t.Errorf("%s: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"0.0.0.0:18121", "192.168.1.5:18121", ":18121", "example.com:18121"} {
+		if err := validateLoopback(bad); err == nil {
+			t.Errorf("%s accepted, want loopback rejection", bad)
+		}
+	}
+}
+
+func TestLogoutClearsJID(t *testing.T) {
+	s := &state{}
+	s.setConn(true, true, "6280000000000@s.whatsapp.net")
+	s.setConn(false, false, "-")
+	if snap := s.snapshot(); snap.JID != "" || snap.LoggedIn || snap.Connected {
+		t.Errorf("after logout = %+v", snap)
+	}
+}

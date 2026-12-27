@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -117,7 +118,9 @@ func (s *state) setConn(connected, loggedIn bool, jid string) {
 	defer s.mu.Unlock()
 	s.connected = connected
 	s.loggedIn = loggedIn
-	if jid != "" {
+	if jid == "-" {
+		s.jid = ""
+	} else if jid != "" {
 		s.jid = jid
 	}
 	if loggedIn {
@@ -127,11 +130,16 @@ func (s *state) setConn(connected, loggedIn bool, jid string) {
 }
 
 type sidecar struct {
-	cfg   config
-	state *state
+	cfg      config
+	state    *state
+	reportMu sync.Mutex
 }
 
 func (sc *sidecar) reportStatus(ctx context.Context) {
+	// Serialize snapshot+POST so a slow earlier report can never
+	// overwrite a newer status in the Blood shell.
+	sc.reportMu.Lock()
+	defer sc.reportMu.Unlock()
 	body, err := json.Marshal(sc.state.snapshot())
 	if err != nil {
 		log.Printf("report status marshal: %v", err)
@@ -208,8 +216,74 @@ func (sc *sidecar) routes() http.Handler {
 	return mux
 }
 
+func validateLoopback(addr string) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	if host == "localhost" {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return &net.AddrError{Err: "SIDECAR_LISTEN must be loopback", Addr: addr}
+	}
+	return nil
+}
+
+func chmod600(path string) {
+	if err := os.Chmod(path, 0o600); err != nil && !os.IsNotExist(err) {
+		log.Printf("chmod 600 %s: %v", path, err)
+	}
+}
+
+// consumeQR handles one QR channel: codes expire per evt.Timeout
+// (first code ~60s, rotations ~20s), terminal events clear state and
+// remove the PNG so no stale QR is ever served or left on disk.
+func (sc *sidecar) consumeQR(ctx context.Context, qrChan <-chan whatsmeow.QRChannelItem) {
+	for evt := range qrChan {
+		switch evt.Event {
+		case "code":
+			ttl := evt.Timeout
+			if ttl <= 0 {
+				ttl = 20 * time.Second
+			}
+			sc.state.setQR(evt.Code, ttl)
+			png, err := qrcode.Encode(evt.Code, qrcode.Medium, 512)
+			if err != nil {
+				log.Printf("qr encode: %v", err)
+			} else if err := os.WriteFile(sc.cfg.qrPNGPath, png, 0o600); err != nil {
+				log.Printf("write qr png: %v", err)
+			} else {
+				chmod600(sc.cfg.qrPNGPath)
+			}
+			log.Printf("qr code ready ttl=%s (scan with sacrificial number only), png=%s", ttl, sc.cfg.qrPNGPath)
+		case "success":
+			sc.state.clearQR()
+			_ = os.Remove(sc.cfg.qrPNGPath)
+			log.Printf("qr pairing success")
+		case "timeout":
+			sc.state.clearQR()
+			_ = os.Remove(sc.cfg.qrPNGPath)
+			log.Printf("qr pairing timed out")
+		case "error":
+			sc.state.clearQR()
+			_ = os.Remove(sc.cfg.qrPNGPath)
+			log.Printf("qr pairing error: %v", evt.Error)
+		default:
+			sc.state.clearQR()
+			_ = os.Remove(sc.cfg.qrPNGPath)
+			log.Printf("qr event %s", evt.Event)
+		}
+		sc.reportStatus(ctx)
+	}
+}
+
 func main() {
 	cfg := configFromEnv()
+	if err := validateLoopback(cfg.listen); err != nil {
+		log.Fatalf("listen: %v", err)
+	}
 	sc := &sidecar{cfg: cfg, state: &state{}}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -220,6 +294,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("open session store: %v", err)
 	}
+	chmod600(cfg.dbPath)
+	chmod600(cfg.dbPath + "-wal")
+	chmod600(cfg.dbPath + "-shm")
 	deviceStore, err := container.GetFirstDevice(ctx)
 	if err != nil {
 		log.Fatalf("get device: %v", err)
@@ -244,21 +321,25 @@ func main() {
 			sc.state.setConn(true, client.IsLoggedIn(), jid)
 			log.Printf("connected jid=%s", jid)
 		case *events.Disconnected:
-			sc.state.setConn(false, client.IsLoggedIn(), "")
+			// Session may still be valid; logged_in tracks stored session.
+			sc.state.setConn(false, client.Store.ID != nil, "")
 			log.Printf("disconnected (auto-reconnect on)")
 		case *events.LoggedOut:
-			sc.state.setConn(false, false, "")
+			sc.state.setConn(false, false, "-")
 			log.Printf("logged out on_connect=%v reason=%v", v.OnConnect, v.Reason)
 		case *events.PairSuccess:
-			sc.state.setConn(true, true, v.ID.String())
+			// Paired, not yet authenticated: Connected sets logged_in.
+			sc.state.setConn(true, false, v.ID.String())
+			sc.state.clearQR()
+			_ = os.Remove(cfg.qrPNGPath)
 			log.Printf("pair success jid=%s", v.ID)
 		case *events.StreamReplaced:
-			sc.state.setConn(false, client.IsLoggedIn(), "")
+			sc.state.setConn(false, client.Store.ID != nil, "")
 			log.Printf("stream replaced by another session")
 		case *events.TemporaryBan:
 			log.Printf("temporary ban code=%v expire=%v", v.Code, v.Expire)
 		case *events.ConnectFailure:
-			sc.state.setConn(false, false, "")
+			sc.state.setConn(false, client.Store.ID != nil, "")
 			log.Printf("connect failure reason=%v message=%s", v.Reason, v.Message)
 		default:
 			// Message/receipt/etc handling is slice 3; log type only, no content.
@@ -267,49 +348,31 @@ func main() {
 		sc.reportStatus(ctx)
 	})
 
-	// QR pairing flow when there is no stored session yet. The QR code is
-	// served on /qr + /qr.png and written to SIDECAR_QR_PNG for the
-	// operator to scan with a SACRIFICIAL number only.
-	if client.Store.ID == nil {
-		qrChan, err := client.GetQRChannel(ctx)
-		if err != nil {
-			log.Fatalf("qr channel: %v", err)
-		}
-		go func() {
-			for evt := range qrChan {
-				switch evt.Event {
-				case "code":
-					sc.state.setQR(evt.Code, 60*time.Second)
-					if err := qrcode.WriteFile(evt.Code, qrcode.Medium, 512, cfg.qrPNGPath); err != nil {
-						log.Printf("write qr png: %v", err)
-					}
-					log.Printf("qr code ready (scan with sacrificial number only), png=%s", cfg.qrPNGPath)
-				case "success":
-					sc.state.clearQR()
-					log.Printf("qr pairing success")
-				case "timeout":
-					sc.state.clearQR()
-					log.Printf("qr pairing timed out")
-				default:
-					log.Printf("qr event %s", evt.Event)
-				}
-				sc.reportStatus(ctx)
-			}
-		}()
-	}
-
 	// Connect in background with retry: a dial failure (e.g. egress
 	// proxy blocking web.whatsapp.com) must not kill the status API.
+	// QR channel is (re)created before every connect attempt while
+	// unpaired, so a transient first dial failure cannot strand the
+	// daemon without QR codes until restart.
 	go func() {
 		backoff := 5 * time.Second
 		for {
+			if client.Store.ID == nil {
+				qrChan, err := client.GetQRChannel(ctx)
+				if err != nil {
+					log.Printf("qr channel: %v (retry in %s)", err, backoff)
+				} else {
+					go sc.consumeQR(ctx, qrChan)
+				}
+			}
 			err := client.ConnectContext(ctx)
 			if err == nil {
 				sc.reportStatus(ctx)
 				return
 			}
 			log.Printf("connect: %v (retry in %s)", err, backoff)
-			sc.state.setConn(false, false, "")
+			sc.state.setConn(false, client.Store.ID != nil, "")
+			sc.state.clearQR()
+			_ = os.Remove(cfg.qrPNGPath)
 			sc.reportStatus(ctx)
 			select {
 			case <-ctx.Done():
@@ -331,7 +394,7 @@ func main() {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				sc.state.setConn(client.IsConnected(), client.IsLoggedIn(), "")
+				sc.state.setConn(client.IsConnected(), client.IsLoggedIn() || client.Store.ID != nil, "")
 				sc.reportStatus(ctx)
 			}
 		}
