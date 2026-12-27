@@ -144,19 +144,25 @@ fn hmac_hex(secret: str, payload: str) -> str {
 fn device_status() -> str needs { std.sys.Fs, std.sys.Env } {
     let line = last_of_kind("status")
     if line.len() == 0 {
-        return "{\"connected\":false,\"logged_in\":false,\"jid\":\"\",\"sidecar\":\"none\"}"
+        return "{\"connected\":false,\"logged_in\":false,\"jid\":\"\",\"sidecar\":\"none\",\"qr_pending\":false}"
     }
     let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
     let connected = try { cur.bool_or("connected", false)? } catch { _ => false }
     let logged_in = try { cur.bool_or("logged_in", false)? } catch { _ => false }
+    let qr_pending = try { cur.bool_or("qr_pending", false)? } catch { _ => false }
     let jid = try { cur.str_or("jid", "")? } catch { _ => "" }
+    let sidecar = try { cur.str_or("sidecar", "fake")? } catch { _ => "fake" }
     let s = "{\"connected\":"
     s.push(if connected { "true" } else { "false" })
     s.push(",\"logged_in\":")
     s.push(if logged_in { "true" } else { "false" })
     s.push(",\"jid\":")
     s.push(std.json.encode(jid))
-    s.push(",\"sidecar\":\"fake\"}")
+    s.push(",\"sidecar\":")
+    s.push(std.json.encode(sidecar))
+    s.push(",\"qr_pending\":")
+    s.push(if qr_pending { "true" } else { "false" })
+    s.push("}")
     s
 }
 
@@ -365,6 +371,10 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
                 rec.push(if opt_bool(cur, "logged_in") { "true" } else { "false" })
                 rec.push(",\"jid\":")
                 rec.push(std.json.encode(jid))
+                rec.push(",\"sidecar\":")
+                rec.push(std.json.encode(req_str(cur, "sidecar") ?? "fake"))
+                rec.push(",\"qr_pending\":")
+                rec.push(if opt_bool(cur, "qr_pending") { "true" } else { "false" })
                 rec.push("}")
                 if !append_line(rec) {
                     return http.Outcome.Reply(json_response(500, err_json("storage write failed")))
