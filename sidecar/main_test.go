@@ -1,0 +1,125 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func testSidecar(bloodURL string) *sidecar {
+	return &sidecar{
+		cfg: config{
+			bloodURL:   bloodURL,
+			token:      "dummy-token",
+			heartbeat:  time.Second,
+			httpClient: &http.Client{Timeout: 2 * time.Second},
+		},
+		state: &state{},
+	}
+}
+
+func TestReportStatusPostsToBloodShell(t *testing.T) {
+	var got statusJSON
+	var gotAuth string
+	blood := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sidecar/status" {
+			t.Errorf("path = %s", r.URL.Path)
+		}
+		gotAuth = r.Header.Get("Authorization")
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode: %v", err)
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"ok": "true"})
+	}))
+	defer blood.Close()
+
+	sc := testSidecar(blood.URL)
+	sc.state.setConn(true, true, "6280000000000@s.whatsapp.net")
+	sc.reportStatus(context.Background())
+
+	if gotAuth != "Bearer dummy-token" {
+		t.Errorf("auth = %q", gotAuth)
+	}
+	if !got.Connected || !got.LoggedIn || got.Sidecar != "whatsmeow" ||
+		got.JID != "6280000000000@s.whatsapp.net" || got.QRPending {
+		t.Errorf("status = %+v", got)
+	}
+}
+
+func TestQRStateExpiry(t *testing.T) {
+	s := &state{}
+	if code, _ := s.qr(); code != "" {
+		t.Errorf("empty qr = %q", code)
+	}
+	s.setQR("2@abc", time.Minute)
+	if code, _ := s.qr(); code != "2@abc" {
+		t.Errorf("qr = %q", code)
+	}
+	if !s.snapshot().QRPending {
+		t.Error("qr_pending should be true")
+	}
+	s.setQR("2@old", -time.Second)
+	if code, _ := s.qr(); code != "" {
+		t.Errorf("expired qr = %q", code)
+	}
+	if s.snapshot().QRPending {
+		t.Error("qr_pending should be false after expiry")
+	}
+	// Login clears any pending QR.
+	s.setQR("2@abc", time.Minute)
+	s.setConn(true, true, "6280000000000@s.whatsapp.net")
+	if code, _ := s.qr(); code != "" {
+		t.Errorf("qr after login = %q", code)
+	}
+}
+
+func TestRoutesAuthAndQR(t *testing.T) {
+	sc := testSidecar("http://127.0.0.1:1")
+	srv := httptest.NewServer(sc.routes())
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/healthz")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz = %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	resp, err = http.Get(srv.URL + "/status")
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("status no auth = %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	req, _ := http.NewRequest("GET", srv.URL+"/qr", nil)
+	req.Header.Set("Authorization", "Bearer dummy-token")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("qr none = %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	sc.state.setQR("2@testcode", time.Minute)
+	req, _ = http.NewRequest("GET", srv.URL+"/qr.png", nil)
+	req.Header.Set("Authorization", "Bearer dummy-token")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK ||
+		resp.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("qr.png = %v %v", resp, err)
+	}
+	resp.Body.Close()
+}
+
+func TestConfigDefaultsLoopback(t *testing.T) {
+	t.Setenv("GOWA_BLOOD_URL", "")
+	t.Setenv("SIDECAR_LISTEN", "")
+	cfg := configFromEnv()
+	if cfg.listen != "127.0.0.1:18121" {
+		t.Errorf("listen = %s, want loopback default", cfg.listen)
+	}
+	if cfg.bloodURL != "http://127.0.0.1:18120" {
+		t.Errorf("bloodURL = %s", cfg.bloodURL)
+	}
+}

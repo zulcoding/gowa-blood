@@ -54,11 +54,13 @@ check("status before sidecar", s == 200 and b["connected"] is False, f"{s} {b}")
 
 # Fake sidecar reports pairing/connection (sacrificial number stand-in).
 s, b = call("POST", "/sidecar/status",
-            {"connected": True, "logged_in": True, "jid": "6280000000000@s.whatsapp.net"})
+            {"connected": True, "logged_in": True, "jid": "6280000000000@s.whatsapp.net",
+             "sidecar": "fake", "qr_pending": False})
 check("sidecar status", s == 200 and b["connected"] and b["logged_in"], f"{s} {b}")
 
 s, b = call("GET", "/device/status")
-check("status after sidecar", b["jid"].startswith("628000"), f"{b}")
+check("status after sidecar", b["jid"].startswith("628000")
+      and b["sidecar"] == "fake" and b["qr_pending"] is False, f"{b}")
 
 # Webhook config: only message events.
 s, b = call("POST", "/webhook/config",

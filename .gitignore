@@ -2,3 +2,6 @@ gowa-blood
 *.jsonl
 .blood/
 __pycache__/
+sidecar/gowa-blood-sidecar
+sidecar/sidecar-session.db*
+sidecar/sidecar-qr.png

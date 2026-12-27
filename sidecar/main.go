@@ -1,0 +1,352 @@
+// Command sidecar is the Go whatsmeow protocol daemon for gowa-blood.
+//
+// Slice 2 scope: QR pairing flow + connection status reporting to the
+// Blood shell (POST /sidecar/status), reconnect handling, isolated
+// SQLite session store, loopback-only HTTP for health/status/QR.
+// No message send/receive yet (slice 3), no call features ever
+// (wacall OFF), sacrificial/test number only, never Kira.
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/skip2/go-qrcode"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	// mattn cgo driver: modernc.org/sqlite pure-Go compile OOM-killed this
+	// VM (and bloats CI); cgo is fine for a sidecar binary.
+	_ "github.com/mattn/go-sqlite3"
+)
+
+type config struct {
+	bloodURL   string
+	token      string
+	listen     string
+	dbPath     string
+	qrPNGPath  string
+	heartbeat  time.Duration
+	httpClient *http.Client
+}
+
+func configFromEnv() config {
+	get := func(k, def string) string {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		return def
+	}
+	return config{
+		bloodURL:   get("GOWA_BLOOD_URL", "http://127.0.0.1:18120"),
+		token:      get("GOWA_BLOOD_TOKEN", "dummy-token"),
+		listen:     get("SIDECAR_LISTEN", "127.0.0.1:18121"),
+		dbPath:     get("SIDECAR_DB", "sidecar-session.db"),
+		qrPNGPath:  get("SIDECAR_QR_PNG", "sidecar-qr.png"),
+		heartbeat:  15 * time.Second,
+		httpClient: &http.Client{Timeout: 5 * time.Second},
+	}
+}
+
+// state is the sidecar's view of the WhatsApp connection, reported to
+// the Blood shell and served on /status.
+type state struct {
+	mu        sync.Mutex
+	connected bool
+	loggedIn  bool
+	jid       string
+	qrCode    string
+	qrExpires time.Time
+}
+
+type statusJSON struct {
+	Connected bool   `json:"connected"`
+	LoggedIn  bool   `json:"logged_in"`
+	JID       string `json:"jid"`
+	Sidecar   string `json:"sidecar"`
+	QRPending bool   `json:"qr_pending"`
+}
+
+func (s *state) snapshot() statusJSON {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return statusJSON{
+		Connected: s.connected,
+		LoggedIn:  s.loggedIn,
+		JID:       s.jid,
+		Sidecar:   "whatsmeow",
+		QRPending: s.qrCode != "" && time.Now().Before(s.qrExpires),
+	}
+}
+
+func (s *state) setQR(code string, ttl time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.qrCode = code
+	s.qrExpires = time.Now().Add(ttl)
+}
+
+func (s *state) clearQR() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.qrCode = ""
+	s.qrExpires = time.Time{}
+}
+
+// qr returns the current pairing code and expiry, or empty if none/expired.
+func (s *state) qr() (string, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.qrCode == "" || !time.Now().Before(s.qrExpires) {
+		return "", time.Time{}
+	}
+	return s.qrCode, s.qrExpires
+}
+
+func (s *state) setConn(connected, loggedIn bool, jid string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.connected = connected
+	s.loggedIn = loggedIn
+	if jid != "" {
+		s.jid = jid
+	}
+	if loggedIn {
+		s.qrCode = ""
+		s.qrExpires = time.Time{}
+	}
+}
+
+type sidecar struct {
+	cfg   config
+	state *state
+}
+
+func (sc *sidecar) reportStatus(ctx context.Context) {
+	body, err := json.Marshal(sc.state.snapshot())
+	if err != nil {
+		log.Printf("report status marshal: %v", err)
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		sc.cfg.bloodURL+"/sidecar/status", bytes.NewReader(body))
+	if err != nil {
+		log.Printf("report status request: %v", err)
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+sc.cfg.token)
+	resp, err := sc.cfg.httpClient.Do(req)
+	if err != nil {
+		// Blood shell may not be up yet; heartbeat retries.
+		log.Printf("report status: %v", err)
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		log.Printf("report status: blood shell returned %s", resp.Status)
+	}
+}
+
+func (sc *sidecar) auth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+sc.cfg.token {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (sc *sidecar) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "service": "gowa-blood-sidecar"})
+	})
+	mux.HandleFunc("GET /status", sc.auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, sc.state.snapshot())
+	}))
+	mux.HandleFunc("GET /qr", sc.auth(func(w http.ResponseWriter, r *http.Request) {
+		code, expires := sc.state.qr()
+		if code == "" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no qr pending"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"code": code, "expires_at": expires.UTC().Format(time.RFC3339),
+		})
+	}))
+	mux.HandleFunc("GET /qr.png", sc.auth(func(w http.ResponseWriter, r *http.Request) {
+		code, _ := sc.state.qr()
+		if code == "" {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "no qr pending"})
+			return
+		}
+		png, err := qrcode.Encode(code, qrcode.Medium, 512)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "qr encode failed"})
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(png)
+	}))
+	return mux
+}
+
+func main() {
+	cfg := configFromEnv()
+	sc := &sidecar{cfg: cfg, state: &state{}}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	container, err := sqlstore.New(ctx, "sqlite3",
+		"file:"+cfg.dbPath+"?_foreign_keys=on",
+		waLog.Stdout("DB", "INFO", true))
+	if err != nil {
+		log.Fatalf("open session store: %v", err)
+	}
+	deviceStore, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		log.Fatalf("get device: %v", err)
+	}
+	client := whatsmeow.NewClient(deviceStore, waLog.Stdout("Client", "INFO", true))
+	// whatsmeow reconnects automatically with backoff; we only report state.
+	client.EnableAutoReconnect = true
+	client.InitialAutoReconnect = true
+	if proxy := os.Getenv("SIDECAR_PROXY"); proxy != "" {
+		if err := client.SetProxyAddress(proxy); err != nil {
+			log.Fatalf("set proxy: %v", err)
+		}
+	}
+
+	client.AddEventHandler(func(evt interface{}) {
+		switch v := evt.(type) {
+		case *events.Connected:
+			jid := ""
+			if client.Store.ID != nil {
+				jid = client.Store.ID.String()
+			}
+			sc.state.setConn(true, client.IsLoggedIn(), jid)
+			log.Printf("connected jid=%s", jid)
+		case *events.Disconnected:
+			sc.state.setConn(false, client.IsLoggedIn(), "")
+			log.Printf("disconnected (auto-reconnect on)")
+		case *events.LoggedOut:
+			sc.state.setConn(false, false, "")
+			log.Printf("logged out on_connect=%v reason=%v", v.OnConnect, v.Reason)
+		case *events.PairSuccess:
+			sc.state.setConn(true, true, v.ID.String())
+			log.Printf("pair success jid=%s", v.ID)
+		case *events.StreamReplaced:
+			sc.state.setConn(false, client.IsLoggedIn(), "")
+			log.Printf("stream replaced by another session")
+		case *events.TemporaryBan:
+			log.Printf("temporary ban code=%v expire=%v", v.Code, v.Expire)
+		case *events.ConnectFailure:
+			sc.state.setConn(false, false, "")
+			log.Printf("connect failure reason=%v message=%s", v.Reason, v.Message)
+		default:
+			// Message/receipt/etc handling is slice 3; log type only, no content.
+			log.Printf("event %T (unhandled in slice 2)", evt)
+		}
+		sc.reportStatus(ctx)
+	})
+
+	// QR pairing flow when there is no stored session yet. The QR code is
+	// served on /qr + /qr.png and written to SIDECAR_QR_PNG for the
+	// operator to scan with a SACRIFICIAL number only.
+	if client.Store.ID == nil {
+		qrChan, err := client.GetQRChannel(ctx)
+		if err != nil {
+			log.Fatalf("qr channel: %v", err)
+		}
+		go func() {
+			for evt := range qrChan {
+				switch evt.Event {
+				case "code":
+					sc.state.setQR(evt.Code, 60*time.Second)
+					if err := qrcode.WriteFile(evt.Code, qrcode.Medium, 512, cfg.qrPNGPath); err != nil {
+						log.Printf("write qr png: %v", err)
+					}
+					log.Printf("qr code ready (scan with sacrificial number only), png=%s", cfg.qrPNGPath)
+				case "success":
+					sc.state.clearQR()
+					log.Printf("qr pairing success")
+				case "timeout":
+					sc.state.clearQR()
+					log.Printf("qr pairing timed out")
+				default:
+					log.Printf("qr event %s", evt.Event)
+				}
+				sc.reportStatus(ctx)
+			}
+		}()
+	}
+
+	// Connect in background with retry: a dial failure (e.g. egress
+	// proxy blocking web.whatsapp.com) must not kill the status API.
+	go func() {
+		backoff := 5 * time.Second
+		for {
+			err := client.ConnectContext(ctx)
+			if err == nil {
+				sc.reportStatus(ctx)
+				return
+			}
+			log.Printf("connect: %v (retry in %s)", err, backoff)
+			sc.state.setConn(false, false, "")
+			sc.reportStatus(ctx)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 60*time.Second {
+				backoff *= 2
+			}
+		}
+	}()
+	sc.reportStatus(ctx)
+
+	go func() {
+		t := time.NewTicker(cfg.heartbeat)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				sc.state.setConn(client.IsConnected(), client.IsLoggedIn(), "")
+				sc.reportStatus(ctx)
+			}
+		}
+	}()
+
+	srv := &http.Server{Addr: cfg.listen, Handler: sc.routes()}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutdownCtx)
+		client.Disconnect()
+	}()
+	log.Printf("sidecar listening on %s (loopback), blood=%s db=%s", cfg.listen, cfg.bloodURL, cfg.dbPath)
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatalf("listen: %v", err)
+	}
+}

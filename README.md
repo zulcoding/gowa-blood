@@ -2,8 +2,10 @@
 
 Our own GOWA shell in the Blood language, hybrid spike: Blood owns the
 REST API, auth, webhook config/signing, dedupe and storage; a sidecar
-(Go whatsmeow, decided in [AUDIT.md](AUDIT.md)) will own only the
-WhatsApp protocol. Slice 0/1 skeleton — fake sidecar in `smoke.py`.
+(Go whatsmeow, decided in [AUDIT.md](AUDIT.md)) owns only the
+WhatsApp protocol. Slice 0/1 skeleton (fake sidecar in `smoke.py`) +
+slice 2 real sidecar in `sidecar/` (QR pairing + status, no
+send/receive yet).
 
 Spike only: Blood 0.0.24 pre-alpha, TLS/crypto unaudited, dummy
 token/secret, loopback only. Sacrificial/test number only in later
@@ -22,12 +24,29 @@ live GOWA v9.12.0 + wac untouched. Cutover/deploy/publish = Rizky.
   secret `GOWA_BLOOD_WEBHOOK_SECRET`); real HTTP delivery + retry is
   slice 3
 
-Sidecar contract (fake in smoke; Go whatsmeow in slice 2):
+Sidecar contract (fake in smoke; real Go whatsmeow in `sidecar/`):
 
-- `POST /sidecar/status {connected, logged_in, jid}`
+- `POST /sidecar/status {connected, logged_in, jid, sidecar, qr_pending}`
 - `POST /sidecar/event {event_id, event, jid, payload}` — deduped by
   `event_id`, filtered by webhook config, delivery intent recorded
-- `GET /sidecar/outbox` — queued sends
+  (real sidecar emits these in slice 3)
+- `GET /sidecar/outbox` — queued sends (slice 3)
+
+## Sidecar (slice 2)
+
+Go whatsmeow daemon, loopback only (`SIDECAR_LISTEN`, default
+`127.0.0.1:18121`), isolated SQLite session store (`SIDECAR_DB`,
+default `sidecar-session.db`, mattn cgo driver — modernc pure-Go
+compile OOM-killed the build VM).
+Reports status to the Blood shell on every connection event + 15s
+heartbeat; whatsmeow auto-reconnect handles drops. QR pairing when no
+stored session: `GET /qr` / `GET /qr.png` (Bearer token) and PNG file
+`SIDECAR_QR_PNG` — **scan with a sacrificial/test number only, never
+Kira**. No message send/receive yet, no call features.
+
+```sh
+cd sidecar && go build -o gowa-blood-sidecar . && ./gowa-blood-sidecar
+```
 
 Storage: append-only JSONL (`GOWA_BLOOD_DATA`, default
 `gowa-blood.jsonl`). bsqlite is viable per AUDIT.md and gets its own

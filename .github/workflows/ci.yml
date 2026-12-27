@@ -40,6 +40,16 @@ jobs:
           sleep 1
           python3 smoke.py http://127.0.0.1:18120 dummy-token
           kill "$(cat /tmp/gowa-blood.pid)"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: sidecar/go.mod
+          cache-dependency-path: sidecar/go.sum
+      - name: Sidecar vet + test + build
+        working-directory: sidecar
+        run: |
+          go vet ./...
+          go test ./...
+          go build -o /tmp/gowa-blood-sidecar .
       - name: Required files + pins
         run: |
           for f in main.blood package.blood README.md AUDIT.md AGENTS.md LICENSE smoke.py; do
