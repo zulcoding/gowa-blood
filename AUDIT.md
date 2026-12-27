@@ -1,0 +1,113 @@
+# Slice 0 audit — GOWA Blood hybrid (2026-12-27)
+
+Checked against `anomalyco/blood` **v0.0.24** (published 2026-12-26) via
+GitHub API file reads at tag `v0.0.24`, plus local toolchain
+`blood-0.0.24-linux-x86_64.tar.gz` (SHA256 verified against release
+`SHA256SUMS.txt`: `e17a8736…eda94` OK). Plan: `~/workspace/whatsapp-digest/gowa-blood-plan-2026-12-27.md`.
+
+## (a) Blood primitives
+
+### pkg/http WebSocket client — EXISTS (sans-IO core + conn driver)
+- `pkg/http/websocket.blood`: RFC 6455 handshake/frame helpers
+  (`websocket_accept_key`, `ws_encode_frame`, `ws_decode_frame` with
+  `WsFrame`/`WsDecoded`), explicitly "No sockets, timers or unsafe code".
+- `pkg/http/client/ws_client.blood`: `WsClient`/`WsConn` with
+  `WsClient.connect(host, path, nonce, …)`, `receive(bytes, mut events)`,
+  `WsEvent.Opened`, `WsPhase.Open`; deterministic unit/split-byte/rejection/
+  loopback tests in `pkg/http/ws_client_tests.blood`.
+- Verdict: a pure-Blood protocol client would not need to write WS framing,
+  but the client core is byte-fed (sans-IO style) — socket/TLS driving,
+  ping/pong policy, reconnect are ours to wire. Hybrid does not need it.
+
+### std.crypto — most Noise/Signal primitives present, unaudited
+Present at v0.0.24 (`std/crypto/`): `x25519` (+`x25519_shared` failing on
+low-order points), `aes_gcm` (`AesGcmKey`), `hkdf_sha256/384/512`
+extract+expand, `hmac_sha256/384/512` + verify, `sha256/512`, `sha1`
+(legacy), `chacha20_poly1305`, `ed25519`, `argon2`, `scrypt`, `pbkdf2`,
+`blake2b/s`, `sha3`. CI checks: BINSEC/Rel, ctgrind, Wycheproof (with
+documented gaps; arm64 only static udiv/sdiv check). README warning stands:
+**early pre-alpha, unaudited, do not use in production**, APIs will change.
+Gaps for a pure-Blood WhatsApp client (code search at v0.0.24, 0 hits):
+- **AES-CBC**: AES core (`aes.blood`) is package-internal backing for GCM;
+  no public CBC mode — WhatsApp media crypto needs AES-256-CBC + HKDF.
+- **XEdDSA**: Signal identity signing is X25519-key EdDSA-style; only plain
+  `ed25519` exists, XEdDSA sign/verify would be new code.
+- **Noise protocol, double ratchet, sender keys, LTHash app-state,
+  binary-node codec, protobuf**: none exist; all new, security-critical.
+Verdict: primitives make pure-Blood *possible later*, not safe/cheap now.
+Hybrid stays. HMAC-SHA256 (webhook signing) is present and used in the
+skeleton, verified against Python `hmac` in smoke.
+
+### bsqlite — real engine, viable, with sharp edges
+`pkg/bsqlite` is a pure-Blood SQLite 3 reader + transaction engine + WAL
+writer: typed `?` binding (values never interpolated), `Database.open`
+(reader) / `open_rw` / `open_writer`, prepare/bind/step, savepoints,
+FK/triggers/views/FTS5, WAL durability controls, C ABI + Wasm snapshot.
+Sharp edges that matter for us:
+- **Clock stopped by default** at 2026-12-15 16:00 UTC until
+  `db.set_clock_wall_ns(...)` — SQL `now`/defaults silently wrong if missed.
+- Writer admission checks; rollback-mode writer = exclusive lease;
+  WAL frame limit 262,144 frames/commit generation.
+- Default constructors retain all-zero hash key (HashDoS) unless
+  `*_with_key` + `std.sys.Random` key for untrusted data.
+- No `WITH RECURSIVE`, `RIGHT/FULL JOIN`, `ATTACH`, `EXPLAIN`.
+Verdict: viable for slice 1+ storage (dedupe/outbox/deliveries with real
+indexes beat JSONL O(file) scans), but skeleton ships JSONL first (proven
+in mailbox-blood) and bsqlite gets its own probe slice with the clock/key
+gotchas handled explicitly. Do not share the file with C SQLite writers
+until interop (`oracle/acid.sh`) is run by us.
+
+## (b) Sidecar choice: Go whatsmeow vs whatsapp-rust
+
+| | tulir/whatsmeow (Go) | oxidezap/whatsapp-rust |
+|---|---|---|
+| Stars / forks / pushed (2026-12-27) | 8,192 / 1,378 / 2026-12-22 | 1,286 / 242 / 2026-12-27 |
+| Created / open issues | 2021-10-06 / 161 | 2025-07-01 / 7 |
+| License | MPL-2.0 | MIT |
+| Releases | no GitHub releases (pin commit) | v0.7.0 Aug, v0.8.0 Nov, v0.9.0 2026-12-18, breaking releases |
+| Maturity | Powers mautrix-whatsapp + Beeper WhatsApp bridge in production for years (maintainer is a Beeper engineer); also the stack under GOWA v9.12.0 we already run for Kira | ~1.5y old, very active (809 PRs in ~4 months), used by ZapFast desktop (5,300+ stars), Oxidezap client, ESP32 client, and the WASM bridge Baileys 7.0 depends on; still pre-1.0, single dominant contributor, no Beeper-scale production pedigree, mobile registration explicitly unverified in production |
+| Bus factor | Solo maintainer, pre-1.0 breaking changes | Single dominant contributor, pre-1.0 breaking changes |
+| Features vs wac needs | QR/pairing, receive+history sync, send text/media, groups, mentions — all proven in our prod | QR/pairing, E2E DM/group, media, history sync, groups/newsletters, even calls (we must keep calls OFF) |
+| Runtime cost | Go binary, ~25 MB RSS (their comparison) | ~9 MB RSS claimed; Tokio + SQLite defaults |
+| Risk | MPL-2.0 file-level copyleft (fine: unmodified lib, own code separate); Go GC | Younger Signal engine rewrite (sans-IO, reads old records); breaking API churn; smaller user base to surface ban/restriction edge cases |
+
+**Decision: Go whatsmeow sidecar for the spike.** Reasons: (1) it is the
+exact protocol stack already trusted with Kira — shadow comparison vs
+GOWA v9.12.0 then isolates *our shell* as the only variable; (2) wac needs
+are narrow and all proven there; (3) whatsapp-rust's advantages (RSS,
+MIT, sans-IO core, whatspec) matter for a later pure/FFI track, not for
+proving the shell. Revisit whatsapp-rust at slice 4 shadow results or if
+Go sidecar RSS/ops hurts; whatspec is the spec source if pure-Blood ever
+starts. FFI into Blood is rejected for now: Blood FFI + unaudited crypto
+boundary adds risk with zero wac benefit over a process boundary.
+Reliability verdict (Rizky asked 2026-12-27): whatsapp-rust is credible
+and fast-moving but **not yet as proven as whatsmeow** — no multi-year
+production bridge pedigree. If Rust is ever proposed for the sidecar, it
+must first pass a reconnect/long-run soak on a sacrificial number
+(≥7 days, forced disconnects, history-sync completeness vs whatsmeow)
+before touching anything Kira-adjacent.
+
+Transport Blood↔sidecar: loopback HTTP/JSON (skeleton contract below).
+Unix socket/stdio can replace it later without changing message shapes;
+loopback HTTP is what both Go and Rust do trivially and what smoke tests
+already prove. Bind 127.0.0.1 only, shared dummy token in spike.
+
+## (c) Skeleton contract (this repo, fake sidecar in smoke.py)
+
+Blood REST (Bearer token, dummy in spike):
+- `GET /healthz` (no auth), `GET /device/status`
+- `POST /send/text {jid,text}` → `202 {id,queued}` (outbox record)
+- `GET|POST /webhook/config {url,events_csv}` (empty csv = all events)
+- `GET /webhook/deliveries` (signed delivery intents; real POST = slice 3)
+Sidecar contract (fake in smoke, Go whatsmeow in slice 2):
+- `POST /sidecar/status {connected,logged_in,jid}`
+- `POST /sidecar/event {event_id,event,jid,payload}` → dedupe by
+  `event_id`, event filter, HMAC-SHA256 `sha256=<hex>` over exact payload
+  bytes recorded with the delivery intent
+- `GET /sidecar/outbox` → queued sends for the sidecar to execute
+
+## Gates (unchanged)
+Sacrificial/test number only; never Kira, never steal Kira's single
+webhook; wacall OFF, no call features; dummy tokens, no prod secrets;
+live GOWA v9.12.0 + wac untouched; shadow only with separate number;
+cutover/deploy/publish = Rizky; review gate 95, Dot+Gemini, Gemini final.

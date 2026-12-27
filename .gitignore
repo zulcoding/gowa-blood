@@ -1,0 +1,4 @@
+gowa-blood
+*.jsonl
+.blood/
+__pycache__/

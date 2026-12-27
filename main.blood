@@ -1,0 +1,397 @@
+namespace gw
+
+// gowa-blood slice 0/1 skeleton: Blood owns REST API, auth, webhook config,
+// HMAC signing, dedupe and storage (JSONL for now; bsqlite probe in AUDIT.md).
+// The WhatsApp protocol lives in a sidecar (Go whatsmeow picked in AUDIT.md);
+// this skeleton talks to a FAKE sidecar over the same loopback-HTTP contract:
+//   sidecar -> Blood : POST /sidecar/status, POST /sidecar/event
+//   Blood -> sidecar : GET  /sidecar/outbox (sidecar polls queued sends)
+// Spike only: dummy token/secret, sacrificial number later, never Kira,
+// wacall OFF, live GOWA/wac untouched. Blood 0.0.24 pre-alpha, TLS/crypto
+// unaudited; loopback only.
+
+fn token() -> str needs { std.sys.Env } {
+    std.sys.Env.var("GOWA_BLOOD_TOKEN") ?? "dummy-token"
+}
+
+fn webhook_secret() -> str needs { std.sys.Env } {
+    std.sys.Env.var("GOWA_BLOOD_WEBHOOK_SECRET") ?? "dummy-webhook-secret"
+}
+
+fn data_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var("GOWA_BLOOD_DATA") ?? "gowa-blood.jsonl"
+}
+
+fn port() -> u16 needs { std.sys.Env } {
+    let raw = std.sys.Env.var("GOWA_BLOOD_PORT") ?? ""
+    let n = try { std.text.parse_u64(raw)? } catch { _ => 0 }
+    if n > 0 && n < 65536 { n.to_u16() } else { 18120 }
+}
+
+// ---------- storage (append-only JSONL, one record per line) ----------
+
+fn read_all() -> str needs { std.sys.Fs, std.sys.Env } {
+    try { std.sys.Fs.read_text(data_path())? } catch { _ => "" }
+}
+
+fn append_line(line: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let fd = std.sys.Fs.open(data_path(), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let payload = line.clone()
+        payload.push("\n")
+        std.sys.Fs.write_all(fd, payload)?
+        true
+    } catch { _ => false }
+}
+
+fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if line.len() > 0 {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+// Cursor is a borrowed view: create it inline at each use site (mailbox-blood
+// pattern); returning it from a helper is view_escapes in Blood 0.0.24.
+fn kind_of(line: str) -> str {
+    try { std.json.Cursor.new(std.bytes.of_str(line.clone())).str_or("kind", "")? } catch { _ => "" }
+}
+
+fn next_id(kind: str) -> u64 needs { std.sys.Fs, std.sys.Env } {
+    let max_id: u64 = 0
+    for line in lines_of(read_all()) {
+        if kind_of(line.clone()) == kind {
+            let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+            let mid = try { cur.u64_or("id", 0)? } catch { _ => 0 }
+            if mid > max_id {
+                max_id = mid
+            }
+        }
+    }
+    max_id + 1
+}
+
+fn last_of_kind(kind: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let found = ""
+    for line in lines_of(read_all()) {
+        if kind_of(line.clone()) == kind {
+            found = line.clone()
+        }
+    }
+    found
+}
+
+// ---------- JSON helpers ----------
+
+fn field_cursor(cur: std.json.Cursor, name: str) -> Option<std.json.Cursor> {
+    try { cur.get_field(name)? } catch { _ => .None }
+}
+
+fn req_str(cur: std.json.Cursor, name: str) -> Option<str> {
+    let f = field_cursor(cur, name) ?? return .None
+    let k = try { f.kind()? } catch { _ => return .None }
+    if !(k is .Str) {
+        return .None
+    }
+    try { .Some(f.as_str()?) } catch { _ => .None }
+}
+
+fn opt_bool(cur: std.json.Cursor, name: str) -> bool {
+    let f = field_cursor(cur, name) ?? return false
+    try { f.as_bool()? } catch { _ => false }
+}
+
+fn body_cursor(req: http.Request) -> Option<std.json.Cursor> {
+    let cur = std.json.Cursor.new(req.body_bytes())
+    let k = try { cur.kind()? } catch { _ => return .None }
+    if !(k is .Object) {
+        return .None
+    }
+    .Some(cur)
+}
+
+fn err_json(message: str) -> str {
+    let s = "{\"error\":"
+    s.push(std.json.encode(message))
+    s.push("}")
+    s
+}
+
+// HMAC-SHA256 hex over the exact payload bytes (wac listener contract:
+// header X-Hub-Signature-256: sha256=<hex>; delivery itself is slice 3).
+fn hmac_hex(secret: str, payload: str) -> str {
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(secret.clone()))
+    std.crypto.HmacSha256.update(mut mac, std.bytes.of_str(payload.clone()))
+    let tag: [u8; 32] = std.crypto.HmacSha256.finish(mut mac)
+    let hex = "0123456789abcdef"
+    let out = ""
+    let i: u64 = 0
+    while i < 32 {
+        let b: u64 = tag[i].to_u64()
+        out.push(hex[b / 16..b / 16 + 1].clone())
+        out.push(hex[b % 16..b % 16 + 1].clone())
+        i += 1
+    }
+    out
+}
+
+// ---------- handlers ----------
+
+fn device_status() -> str needs { std.sys.Fs, std.sys.Env } {
+    let line = last_of_kind("status")
+    if line.len() == 0 {
+        return "{\"connected\":false,\"logged_in\":false,\"jid\":\"\",\"sidecar\":\"none\"}"
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+    let connected = try { cur.bool_or("connected", false)? } catch { _ => false }
+    let logged_in = try { cur.bool_or("logged_in", false)? } catch { _ => false }
+    let jid = try { cur.str_or("jid", "")? } catch { _ => "" }
+    let s = "{\"connected\":"
+    s.push(if connected { "true" } else { "false" })
+    s.push(",\"logged_in\":")
+    s.push(if logged_in { "true" } else { "false" })
+    s.push(",\"jid\":")
+    s.push(std.json.encode(jid))
+    s.push(",\"sidecar\":\"fake\"}")
+    s
+}
+
+fn webhook_config_json() -> str needs { std.sys.Fs, std.sys.Env } {
+    let line = last_of_kind("webhook_config")
+    if line.len() == 0 {
+        return "{\"url\":\"\",\"events_csv\":\"\"}"
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+    let url = try { cur.str_or("url", "")? } catch { _ => "" }
+    let events = try { cur.str_or("events_csv", "")? } catch { _ => "" }
+    let s = "{\"url\":"
+    s.push(std.json.encode(url))
+    s.push(",\"events_csv\":")
+    s.push(std.json.encode(events))
+    s.push("}")
+    s
+}
+
+fn list_kind(kind: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let out = "["
+    let first = true
+    for line in lines_of(read_all()) {
+        if kind_of(line.clone()) == kind {
+            if first {
+                first = false
+            } else {
+                out.push(",")
+            }
+            out.push(line)
+        }
+    }
+    out.push("]")
+    out
+}
+
+// POST /sidecar/event: dedupe by event_id, event filter, record a signed
+// delivery intent. Actual HTTP delivery + retry/backoff is slice 3.
+fn sidecar_event(req: http.Request) -> (u16, str)
+    needs { std.sys.Fs, std.sys.Env }
+{
+    let cur = body_cursor(req) ?? return (400, err_json("body must be a JSON object"))
+    let event_id = req_str(cur, "event_id") ?? return (400, err_json("event_id (string) required"))
+    let event = req_str(cur, "event") ?? return (400, err_json("event (string) required"))
+    let jid = req_str(cur, "jid") ?? ""
+    if event_id.len() == 0 || event.len() == 0 {
+        return (400, err_json("event_id and event must be non-empty"))
+    }
+    // Payload: raw JSON of the payload field, or "{}" when absent.
+    let payload = "{}"
+    if field_cursor(cur, "payload") is .Some(p) {
+        payload = try { std.text.from_utf8_slice(p.raw()?)? } catch { _ => "{}" }
+    }
+    for line in lines_of(read_all()) {
+        if kind_of(line.clone()) == "event" {
+            let seen = try { std.json.Cursor.new(std.bytes.of_str(line.clone())).str_or("event_id", "")? } catch { _ => "" }
+            if seen == event_id {
+                return (200, "{\"deduped\":true}")
+            }
+        }
+    }
+    let rec = "{\"kind\":\"event\",\"event_id\":"
+    rec.push(std.json.encode(event_id.clone()))
+    rec.push(",\"event\":")
+    rec.push(std.json.encode(event.clone()))
+    rec.push(",\"jid\":")
+    rec.push(std.json.encode(jid))
+    rec.push(",\"payload\":")
+    rec.push(payload.clone())
+    rec.push("}")
+    if !append_line(rec) {
+        return (500, err_json("storage write failed"))
+    }
+    // Event filter from webhook config (empty csv = all events).
+    let cfg_line = last_of_kind("webhook_config")
+    let cfg_url = ""
+    let cfg_events = ""
+    if cfg_line.len() > 0 {
+        let cfg = std.json.Cursor.new(std.bytes.of_str(cfg_line.clone()))
+        cfg_url = try { cfg.str_or("url", "")? } catch { _ => "" }
+        cfg_events = try { cfg.str_or("events_csv", "")? } catch { _ => "" }
+    }
+    if cfg_url.len() == 0 {
+        return (202, "{\"accepted\":true,\"delivery\":\"no_webhook_configured\"}")
+    }
+    if cfg_events.len() > 0 {
+        let allowed = false
+        for name in cfg_events.split(",") {
+            if name == event {
+                allowed = true
+            }
+        }
+        if !allowed {
+            return (202, "{\"accepted\":true,\"delivery\":\"filtered\"}")
+        }
+    }
+    let did = next_id("delivery")
+    let sig = hmac_hex(webhook_secret(), payload)
+    let drec = "{\"kind\":\"delivery\",\"id\":"
+    drec.push(std.text.show(did))
+    drec.push(",\"event_id\":")
+    drec.push(std.json.encode(event_id))
+    drec.push(",\"event\":")
+    drec.push(std.json.encode(event))
+    drec.push(",\"url\":")
+    drec.push(std.json.encode(cfg_url))
+    drec.push(",\"signature\":\"sha256=")
+    drec.push(sig)
+    drec.push("\",\"status\":\"recorded\"}")
+    if !append_line(drec) {
+        return (500, err_json("storage write failed"))
+    }
+    let out = "{\"accepted\":true,\"delivery_id\":"
+    out.push(std.text.show(did))
+    out.push("}")
+    (202, out)
+}
+
+// ---------- HTTP layer ----------
+
+fn json_response(status: u16, move body: str) -> http.Response {
+    let resp = http.Response.text(status, move body)
+    resp.content_type = "application/json"
+    resp
+}
+
+layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 0)?
+        b.add(.Get, "/device/status", 1)?
+        b.add(.Post, "/send/text", 2)?
+        b.add(.Get, "/webhook/config", 3)?
+        b.add(.Post, "/webhook/config", 4)?
+        b.add(.Post, "/sidecar/event", 5)?
+        b.add(.Get, "/sidecar/outbox", 6)?
+        b.add(.Get, "/webhook/deliveries", 7)?
+        b.add(.Post, "/sidecar/status", 8)?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let _ = meta
+        if http.unmatched_response(req) is .Some(answer) {
+            return http.Outcome.Reply(answer)
+        }
+        if req.route_id == 0 {
+            return http.Outcome.Reply(json_response(200, "{\"status\":\"ok\",\"service\":\"gowa-blood\"}"))
+        }
+        if (req.bearer() ?? "") != token() {
+            return http.Outcome.Reply(json_response(401, err_json("unauthorized")))
+        }
+        match req.route_id {
+            1 => http.Outcome.Reply(json_response(200, device_status()))
+            2 => {
+                let cur = body_cursor(req) ?? return http.Outcome.Reply(json_response(400, err_json("body must be a JSON object")))
+                let jid = req_str(cur, "jid") ?? return http.Outcome.Reply(json_response(400, err_json("jid (string) required")))
+                let text = req_str(cur, "text") ?? return http.Outcome.Reply(json_response(400, err_json("text (string) required")))
+                if jid.len() == 0 || text.len() == 0 {
+                    return http.Outcome.Reply(json_response(400, err_json("jid and text must be non-empty")))
+                }
+                let oid = next_id("outbox")
+                let rec = "{\"kind\":\"outbox\",\"id\":"
+                rec.push(std.text.show(oid))
+                rec.push(",\"jid\":")
+                rec.push(std.json.encode(jid))
+                rec.push(",\"text\":")
+                rec.push(std.json.encode(text))
+                rec.push("}")
+                if !append_line(rec) {
+                    return http.Outcome.Reply(json_response(500, err_json("storage write failed")))
+                }
+                let out = "{\"id\":"
+                out.push(std.text.show(oid))
+                out.push(",\"queued\":true}")
+                http.Outcome.Reply(json_response(202, out))
+            }
+            3 => http.Outcome.Reply(json_response(200, webhook_config_json()))
+            4 => {
+                let cur = body_cursor(req) ?? return http.Outcome.Reply(json_response(400, err_json("body must be a JSON object")))
+                let url = req_str(cur, "url") ?? return http.Outcome.Reply(json_response(400, err_json("url (string) required")))
+                let events = req_str(cur, "events_csv") ?? ""
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return http.Outcome.Reply(json_response(400, err_json("url must start with http:// or https://")))
+                }
+                let rec = "{\"kind\":\"webhook_config\",\"url\":"
+                rec.push(std.json.encode(url))
+                rec.push(",\"events_csv\":")
+                rec.push(std.json.encode(events))
+                rec.push("}")
+                if !append_line(rec) {
+                    return http.Outcome.Reply(json_response(500, err_json("storage write failed")))
+                }
+                http.Outcome.Reply(json_response(200, webhook_config_json()))
+            }
+            5 => {
+                let (status, out) = sidecar_event(req)
+                http.Outcome.Reply(json_response(status, out))
+            }
+            6 => http.Outcome.Reply(json_response(200, list_kind("outbox")))
+            7 => http.Outcome.Reply(json_response(200, list_kind("delivery")))
+            8 => {
+                let cur = body_cursor(req) ?? return http.Outcome.Reply(json_response(400, err_json("body must be a JSON object")))
+                let jid = req_str(cur, "jid") ?? ""
+                let rec = "{\"kind\":\"status\",\"connected\":"
+                rec.push(if opt_bool(cur, "connected") { "true" } else { "false" })
+                rec.push(",\"logged_in\":")
+                rec.push(if opt_bool(cur, "logged_in") { "true" } else { "false" })
+                rec.push(",\"jid\":")
+                rec.push(std.json.encode(jid))
+                rec.push("}")
+                if !append_line(rec) {
+                    return http.Outcome.Reply(json_response(500, err_json("storage write failed")))
+                }
+                http.Outcome.Reply(json_response(200, device_status()))
+            }
+            _ => http.Outcome.Reply(http.Response.text(404, "not found\n"))
+        }
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let _ = meta
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.Ticker.None,
+        Exchange.Gw,
+    } {
+        let p = port()
+        std.sys.Stdio.eprintln("gowa-blood on ${std.text.show(p)}")
+        http.serve_exchange(p)?
+    }
+}
