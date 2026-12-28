@@ -38,6 +38,14 @@ Ack contract: unknown id → 404, missing/non-bool `ok` → 400,
 duplicate ack → 200 `deduped` (idempotent). Acked items leave the
 pending lists and stay acked across restart (JSONL ack records).
 
+Input bounds (slice 4): every stored string is capped — send/status
+`jid` ≤256 B, `text` ≤16384 B, webhook `url` ≤2048 B, `events_csv`
+≤1024 B, status `sidecar` ≤64 B, event `event_id` ≤512 B / `event`
+≤128 B / `payload` ≤65536 B; oversized → 400 and stored state is not
+clobbered. Ack `error` >512 B is replaced with a placeholder instead
+of rejected, so an ack can never become a poison redelivery loop
+(the real sidecar already truncates its errors to 300 chars).
+
 ## Sidecar (slice 2 + 3)
 
 Go whatsmeow daemon, loopback only (`SIDECAR_LISTEN`, default

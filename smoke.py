@@ -213,4 +213,36 @@ s, b = call("POST", "/sidecar/event",
              "payload": {"text": "z" * 70000}})
 check("oversized payload 400", s == 400, f"{s} {b}")
 
+# Slice 4 input bounds: oversized strings 400 and must not clobber
+# stored state; oversized ack error still acks (placeholder stored).
+s, b = call("POST", "/send/text", {"jid": "6" * 250 + "@s.whatsapp.net", "text": "x"})
+check("send oversized jid 400", s == 400, f"{s} {b}")
+s, b = call("POST", "/webhook/config", {"url": "http://127.0.0.1/" + "a" * 2048})
+check("webhook oversized url 400", s == 400, f"{s} {b}")
+s, b = call("POST", "/webhook/config",
+            {"url": "http://127.0.0.1:3003/api/webhook/gowa",
+             "events_csv": "message," * 200})
+check("webhook oversized events_csv 400", s == 400, f"{s} {b}")
+s, b = call("GET", "/webhook/config")
+check("webhook config unclobbered", s == 200 and b["events_csv"] == ""
+      and b["url"].endswith("/api/webhook/gowa"), f"{s} {b}")
+s, b = call("POST", "/sidecar/status", {"connected": True, "jid": "6" * 300})
+check("status oversized jid 400", s == 400, f"{s} {b}")
+s, b = call("POST", "/sidecar/status",
+            {"connected": True, "jid": "6280000000000@s.whatsapp.net",
+             "sidecar": "s" * 100})
+check("status oversized sidecar 400", s == 400, f"{s} {b}")
+s, b = call("GET", "/device/status")
+check("status unclobbered", b["jid"].startswith("628000")
+      and b["sidecar"] == "fake", f"{b}")
+s, b = call("POST", "/send/text", {"jid": "628111@s.whatsapp.net", "text": "ackcap"})
+check("send queued ackcap", s == 202 and b["queued"], f"{s} {b}")
+ack_id = b["id"]
+s, b = call("POST", "/sidecar/outbox/ack",
+            {"id": ack_id, "ok": False, "error": "e" * 600})
+check("ack oversized error still acks", s == 200 and b.get("acked") is True,
+      f"{s} {b}")
+s, b = call("GET", "/sidecar/outbox")
+check("outbox empty after oversized-error ack", s == 200 and b == [], f"{s} {b}")
+
 print(f"SMOKE PASS {passed} checks")

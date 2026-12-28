@@ -128,3 +128,15 @@ check/build + extended smoke + go vet/test/build with httptest fake
 shell/receiver); live pairing/send/receive on a sacrificial number
 remains unproven. Gates unchanged: never Kira, wacall OFF, live
 GOWA/wac untouched, cutover/deploy/publish = Rizky.
+
+## Slice 4 addendum (2026-12-28)
+
+Input-bounds hardening in the Blood shell: caps on every previously
+unbounded stored string (send/status jid, webhook url/events_csv,
+status sidecar name), oversized → 400 without clobbering stored
+config/status; ack error >512 B stored as a placeholder rather than
+rejected (poison-ack avoidance; sidecar truncates to 300 already).
+Smoke covers each cap + unclobbered state + oversized-error ack.
+No protocol/live change; gates unchanged (never Kira, wacall OFF,
+live GOWA/wac untouched, deploy/publish = Rizky). bsqlite probe and
+slice-4 shadow on a sacrificial number remain later, separate slices.
