@@ -1,11 +1,13 @@
 namespace gw
 
-// gowa-blood slice 0/1 skeleton: Blood owns REST API, auth, webhook config,
-// HMAC signing, dedupe and storage (JSONL for now; bsqlite probe in AUDIT.md).
-// The WhatsApp protocol lives in a sidecar (Go whatsmeow picked in AUDIT.md);
-// this skeleton talks to a FAKE sidecar over the same loopback-HTTP contract:
-//   sidecar -> Blood : POST /sidecar/status, POST /sidecar/event
-//   Blood -> sidecar : GET  /sidecar/outbox (sidecar polls queued sends)
+// gowa-blood: Blood owns REST API, auth, webhook config, HMAC signing,
+// dedupe and storage (JSONL for now; bsqlite probe in AUDIT.md). The
+// WhatsApp protocol + outbound HTTP delivery live in the Go whatsmeow
+// sidecar (AUDIT.md; Blood TLS unaudited) over loopback HTTP:
+//   sidecar -> Blood : POST /sidecar/status, POST /sidecar/event,
+//                      POST /sidecar/outbox/ack, POST /sidecar/deliveries/ack
+//   Blood -> sidecar : GET  /sidecar/outbox, GET /sidecar/deliveries
+//                      (pending = no ack record; at-least-once)
 // Spike only: dummy token/secret, sacrificial number later, never Kira,
 // wacall OFF, live GOWA/wac untouched. Blood 0.0.24 pre-alpha, TLS/crypto
 // unaudited; loopback only.
@@ -200,7 +202,8 @@ fn list_kind(kind: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 // POST /sidecar/event: dedupe by event_id, event filter, record a signed
-// delivery intent. Actual HTTP delivery + retry/backoff is slice 3.
+// delivery intent (exact payload bytes + signature + url); the Go
+// sidecar performs HTTP delivery + retry (slice 3, workers.go).
 fn sidecar_event(req: http.Request) -> (u16, str)
     needs { std.sys.Fs, std.sys.Env }
 {
@@ -269,6 +272,8 @@ fn sidecar_event(req: http.Request) -> (u16, str)
     drec.push(std.json.encode(event))
     drec.push(",\"url\":")
     drec.push(std.json.encode(cfg_url))
+    drec.push(",\"payload\":")
+    drec.push(payload.clone())
     drec.push(",\"signature\":\"sha256=")
     drec.push(sig)
     drec.push("\",\"status\":\"recorded\"}")
@@ -279,6 +284,101 @@ fn sidecar_event(req: http.Request) -> (u16, str)
     out.push(std.text.show(did))
     out.push("}")
     (202, out)
+}
+
+// Pending = record with no ack record of the matching ack kind.
+// Ack kinds: outbox_ack {id,ok,error}, delivery_ack {id,ok,attempts,error}.
+fn acked_ids(ack_kind: str) -> Vec<u64> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<u64> = []
+    for line in lines_of(read_all()) {
+        if kind_of(line.clone()) == ack_kind {
+            let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+            out.push(try { cur.u64_or("id", 0)? } catch { _ => 0 })
+        }
+    }
+    out
+}
+
+fn list_pending(kind: str, ack_kind: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let acked = acked_ids(ack_kind)
+    let out = "["
+    let first = true
+    for line in lines_of(read_all()) {
+        if kind_of(line.clone()) == kind {
+            let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+            let id = try { cur.u64_or("id", 0)? } catch { _ => 0 }
+            let done = false
+            for a in acked {
+                if a == id {
+                    done = true
+                }
+            }
+            if !done {
+                if first {
+                    first = false
+                } else {
+                    out.push(",")
+                }
+                out.push(line)
+            }
+        }
+    }
+    out.push("]")
+    out
+}
+
+// Ack contract: id must name an existing target record (unknown ->
+// 404), ok must be an explicit bool (missing/wrong type -> 400, never
+// silently false), a duplicate ack is idempotent (200 deduped, no
+// second record). Acked ids leave the pending list and survive
+// restart via the JSONL ack record.
+fn ack(req: http.Request, ack_kind: str, target_kind: str) -> (u16, str) needs { std.sys.Fs, std.sys.Env } {
+    let cur = body_cursor(req) ?? return (400, err_json("body must be a JSON object"))
+    let idf = field_cursor(cur, "id") ?? return (400, err_json("id (number) required"))
+    let id = try { idf.as_u64()? } catch { _ => return (400, err_json("id (number) required")) }
+    if id == 0 {
+        return (400, err_json("id must be non-zero"))
+    }
+    let okf = field_cursor(cur, "ok") ?? return (400, err_json("ok (bool) required"))
+    let ok_val = try { okf.as_bool()? } catch { _ => return (400, err_json("ok (bool) required")) }
+    let attempts: u64 = 0
+    if field_cursor(cur, "attempts") is .Some(af) {
+        attempts = try { af.as_u64()? } catch { _ => return (400, err_json("attempts (number) invalid")) }
+    }
+    let found = false
+    for line in lines_of(read_all()) {
+        if kind_of(line.clone()) == target_kind {
+            let cur2 = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+            let mid = try { cur2.u64_or("id", 0)? } catch { _ => 0 }
+            if mid == id {
+                found = true
+            }
+        }
+    }
+    if !found {
+        return (404, err_json("unknown id"))
+    }
+    let acked = acked_ids(ack_kind)
+    for a in acked {
+        if a == id {
+            return (200, "{\"acked\":true,\"deduped\":true}")
+        }
+    }
+    let rec = "{\"kind\":"
+    rec.push(std.json.encode(ack_kind))
+    rec.push(",\"id\":")
+    rec.push(std.text.show(id))
+    rec.push(",\"ok\":")
+    rec.push(if ok_val { "true" } else { "false" })
+    rec.push(",\"attempts\":")
+    rec.push(std.text.show(attempts))
+    rec.push(",\"error\":")
+    rec.push(std.json.encode(req_str(cur, "error") ?? ""))
+    rec.push("}")
+    if !append_line(rec) {
+        return (500, err_json("storage write failed"))
+    }
+    (200, "{\"acked\":true}")
 }
 
 // ---------- HTTP layer ----------
@@ -300,6 +400,9 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
         b.add(.Get, "/sidecar/outbox", 6)?
         b.add(.Get, "/webhook/deliveries", 7)?
         b.add(.Post, "/sidecar/status", 8)?
+        b.add(.Post, "/sidecar/outbox/ack", 9)?
+        b.add(.Get, "/sidecar/deliveries", 10)?
+        b.add(.Post, "/sidecar/deliveries/ack", 11)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -360,7 +463,7 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
                 let (status, out) = sidecar_event(req)
                 http.Outcome.Reply(json_response(status, out))
             }
-            6 => http.Outcome.Reply(json_response(200, list_kind("outbox")))
+            6 => http.Outcome.Reply(json_response(200, list_pending("outbox", "outbox_ack")))
             7 => http.Outcome.Reply(json_response(200, list_kind("delivery")))
             8 => {
                 let cur = body_cursor(req) ?? return http.Outcome.Reply(json_response(400, err_json("body must be a JSON object")))
@@ -380,6 +483,15 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
                     return http.Outcome.Reply(json_response(500, err_json("storage write failed")))
                 }
                 http.Outcome.Reply(json_response(200, device_status()))
+            }
+            9 => {
+                let (status, out) = ack(req, "outbox_ack", "outbox")
+                http.Outcome.Reply(json_response(status, out))
+            }
+            10 => http.Outcome.Reply(json_response(200, list_pending("delivery", "delivery_ack")))
+            11 => {
+                let (status, out) = ack(req, "delivery_ack", "delivery")
+                http.Outcome.Reply(json_response(status, out))
             }
             _ => http.Outcome.Reply(http.Response.text(404, "not found\n"))
         }

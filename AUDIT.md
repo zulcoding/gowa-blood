@@ -111,3 +111,20 @@ Sacrificial/test number only; never Kira, never steal Kira's single
 webhook; wacall OFF, no call features; dummy tokens, no prod secrets;
 live GOWA v9.12.0 + wac untouched; shadow only with separate number;
 cutover/deploy/publish = Rizky; review gate 95, Dot+Gemini, Gemini final.
+
+## Slice 3 addendum (2026-12-28)
+
+Webhook delivery + retry, outbox send execution and incoming-message
+emit implemented in the Go sidecar (`sidecar/workers.go`), not Blood:
+Blood TLS is unaudited, Go owns outbound HTTPS. Blood records the
+exact payload bytes + HMAC signature + URL; the sidecar POSTs those
+bytes unchanged (signature stays valid), bounded attempts/backoff,
+no redirect following, metadata/link-local SSRF block at validate +
+dial time (loopback/private allowed: operator-configured spike URL).
+Pending = no ack record in JSONL; ack unknown-id 404, duplicate
+idempotent, `ok` must be explicit bool. At-least-once semantics
+documented in README. Verified by CI at exact PR head (blood
+check/build + extended smoke + go vet/test/build with httptest fake
+shell/receiver); live pairing/send/receive on a sacrificial number
+remains unproven. Gates unchanged: never Kira, wacall OFF, live
+GOWA/wac untouched, cutover/deploy/publish = Rizky.

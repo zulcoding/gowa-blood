@@ -15,8 +15,12 @@ func testSidecar(bloodURL string) *sidecar {
 		cfg: config{
 			bloodURL:   bloodURL,
 			token:      "dummy-token",
-			heartbeat:  time.Second,
-			httpClient: &http.Client{Timeout: 2 * time.Second},
+			heartbeat:        time.Second,
+			httpClient:       &http.Client{Timeout: 2 * time.Second},
+			pollInterval:     10 * time.Millisecond,
+			deliveryAttempts: 3,
+			deliveryBackoff:  time.Millisecond,
+			deliveryTimeout:  2 * time.Second,
 		},
 		state: &state{},
 	}

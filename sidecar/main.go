@@ -1,10 +1,9 @@
 // Command sidecar is the Go whatsmeow protocol daemon for gowa-blood.
 //
-// Slice 2 scope: QR pairing flow + connection status reporting to the
-// Blood shell (POST /sidecar/status), reconnect handling, isolated
-// SQLite session store, loopback-only HTTP for health/status/QR.
-// No message send/receive yet (slice 3), no call features ever
-// (wacall OFF), sacrificial/test number only, never Kira.
+// Slice 2: QR pairing + status reporting. Slice 3 (workers.go):
+// webhook delivery with retry, outbox send execution, incoming
+// message emit. No call features ever (wacall OFF), sacrificial/test
+// number only, never Kira.
 package main
 
 import (
@@ -24,6 +23,7 @@ import (
 	"github.com/skip2/go-qrcode"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	// mattn cgo driver: modernc.org/sqlite pure-Go compile OOM-killed this
@@ -39,6 +39,11 @@ type config struct {
 	qrPNGPath  string
 	heartbeat  time.Duration
 	httpClient *http.Client
+	// Slice 3 worker tuning (fixed defaults; tests override).
+	pollInterval     time.Duration
+	deliveryAttempts int
+	deliveryBackoff  time.Duration
+	deliveryTimeout  time.Duration
 }
 
 func configFromEnv() config {
@@ -54,8 +59,12 @@ func configFromEnv() config {
 		listen:     get("SIDECAR_LISTEN", "127.0.0.1:18121"),
 		dbPath:     get("SIDECAR_DB", "sidecar-session.db"),
 		qrPNGPath:  get("SIDECAR_QR_PNG", "sidecar-qr.png"),
-		heartbeat:  15 * time.Second,
-		httpClient: &http.Client{Timeout: 5 * time.Second},
+		heartbeat:        15 * time.Second,
+		httpClient:       &http.Client{Timeout: 5 * time.Second},
+		pollInterval:     2 * time.Second,
+		deliveryAttempts: 5,
+		deliveryBackoff:  time.Second,
+		deliveryTimeout:  10 * time.Second,
 	}
 }
 
@@ -150,6 +159,10 @@ type sidecar struct {
 	clientMu sync.Mutex
 	client   *whatsmeow.Client
 	gen      uint64
+	// Slice 3 seams (nil = real whatsmeow / guarded delivery client).
+	sendText       func(ctx context.Context, jid types.JID, text string) error
+	ready          func() bool
+	deliveryClient *http.Client
 }
 
 func signalWake(wake chan struct{}) {
@@ -200,6 +213,12 @@ func (sc *sidecar) currentClient() *whatsmeow.Client {
 	sc.clientMu.Lock()
 	defer sc.clientMu.Unlock()
 	return sc.client
+}
+
+func (sc *sidecar) currentClientGen() (uint64, *whatsmeow.Client) {
+	sc.clientMu.Lock()
+	defer sc.clientMu.Unlock()
+	return sc.gen, sc.client
 }
 
 func (sc *sidecar) reportStatus(ctx context.Context) {
@@ -476,6 +495,14 @@ func main() {
 			}
 		}
 		client.AddEventHandler(func(evt interface{}) {
+			if msg, ok := evt.(*events.Message); ok {
+				// Emit outside clientMu (it does HTTP); generation
+				// checked first so retired clients never emit.
+				if sc.isCurrent(gen) {
+					go sc.emitMessage(ctx, msg)
+				}
+				return
+			}
 			handled := sc.withCurrent(gen, func() {
 				switch v := evt.(type) {
 				case *events.Connected:
@@ -514,7 +541,7 @@ func main() {
 					signalWake(wake)
 					log.Printf("connect failure reason=%v message=%s", v.Reason, v.Message)
 				default:
-					log.Printf("event %T (unhandled in slice 2)", evt)
+					log.Printf("event %T (unhandled)", evt)
 				}
 			})
 			if handled {
@@ -599,6 +626,7 @@ func main() {
 		}
 	}()
 	sc.reportStatus(ctx)
+	go sc.runWorkers(ctx)
 
 	go func() {
 		t := time.NewTicker(cfg.heartbeat)

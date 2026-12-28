@@ -113,4 +113,58 @@ check("send empty jid 400", s == 400, f"{s} {b}")
 s, b = call("GET", "/sidecar/outbox")
 check("outbox poll", s == 200 and len(b) == 1 and b[0]["text"] == "balas", f"{s} {b}")
 
+# Slice 3 pending/ack contract (fake sidecar): pending carries exact
+# payload + signature; ack removes from pending; unknown id 404;
+# duplicate ack idempotent; missing ok 400 (never silently false).
+s, b = call("GET", "/sidecar/deliveries")
+check("delivery pending with payload", s == 200 and len(b) == 1
+      and b[0]["payload"]["text"] == "halo"
+      and b[0]["signature"].startswith("sha256="), f"{s} {b}")
+
+s, b = call("POST", "/sidecar/deliveries/ack", {"id": 999, "ok": True})
+check("delivery ack unknown 404", s == 404, f"{s} {b}")
+
+s, b = call("POST", "/sidecar/deliveries/ack", {"id": 1})
+check("delivery ack missing ok 400", s == 400, f"{s} {b}")
+
+s, b = call("POST", "/sidecar/deliveries/ack",
+            {"id": 1, "ok": True, "attempts": 2})
+check("delivery ack ok", s == 200 and b.get("acked") is True, f"{s} {b}")
+
+s, b = call("GET", "/sidecar/deliveries")
+check("delivery pending empty after ack", s == 200 and b == [], f"{s} {b}")
+
+s, b = call("POST", "/sidecar/deliveries/ack", {"id": 1, "ok": True})
+check("delivery ack duplicate deduped", s == 200 and b.get("deduped") is True,
+      f"{s} {b}")
+
+s, b = call("POST", "/sidecar/outbox/ack", {"id": 1, "ok": True})
+check("outbox ack ok", s == 200 and b.get("acked") is True, f"{s} {b}")
+
+s, b = call("GET", "/sidecar/outbox")
+check("outbox pending empty after ack", s == 200 and b == [], f"{s} {b}")
+
+s, b = call("POST", "/sidecar/outbox/ack", {"id": 999, "ok": False})
+check("outbox ack unknown 404", s == 404, f"{s} {b}")
+
+# Dead-letter path: ok=false ack also removes from pending (no
+# infinite retry); the error is recorded in the JSONL ack record.
+s, b = call("POST", "/send/text", {"jid": "bad-jid", "text": "x"})
+check("send queued 2", s == 202 and b["id"] == 2, f"{s} {b}")
+s, b = call("POST", "/sidecar/outbox/ack",
+            {"id": 2, "ok": False, "error": "invalid jid"})
+check("outbox dead-letter ack", s == 200, f"{s} {b}")
+s, b = call("GET", "/sidecar/outbox")
+check("outbox empty after dead-letter", s == 200 and b == [], f"{s} {b}")
+
+s, b = call("POST", "/sidecar/event",
+            {"event_id": "evt-3", "event": "message", "jid": "120363@g.us",
+             "payload": {"from": "628111@s.whatsapp.net", "text": "lagi"}})
+check("event 3 delivery", s == 202 and b.get("delivery_id") == 2, f"{s} {b}")
+s, b = call("POST", "/sidecar/deliveries/ack",
+            {"id": 2, "ok": False, "attempts": 5, "error": "receiver 502"})
+check("delivery dead-letter ack", s == 200, f"{s} {b}")
+s, b = call("GET", "/sidecar/deliveries")
+check("deliveries empty after dead-letter", s == 200 and b == [], f"{s} {b}")
+
 print(f"SMOKE PASS {passed} checks")
