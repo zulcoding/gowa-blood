@@ -45,6 +45,7 @@ type config struct {
 	deliveryAttempts int
 	deliveryBackoff  time.Duration
 	deliveryTimeout  time.Duration
+	sendTimeout      time.Duration
 }
 
 func configFromEnv() config {
@@ -67,6 +68,7 @@ func configFromEnv() config {
 		deliveryAttempts: 5,
 		deliveryBackoff:  time.Second,
 		deliveryTimeout:  10 * time.Second,
+		sendTimeout:      30 * time.Second,
 	}
 }
 

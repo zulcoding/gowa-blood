@@ -406,3 +406,124 @@ func TestRetireCancelsGenerationLease(t *testing.T) {
 		t.Error("retired generation must have no lease")
 	}
 }
+
+func TestProcessSpoolConcurrentNoDuplicate(t *testing.T) {
+	// Regression (Neon P2): processSpool runs from the poll loop and
+	// per incoming message; concurrent processors must not POST the
+	// same spooled event twice or race the spool rewrite.
+	var mu sync.Mutex
+	seen := map[string]int{}
+	shell := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var evt sidecarEvent
+		_ = json.NewDecoder(r.Body).Decode(&evt)
+		time.Sleep(30 * time.Millisecond) // widen the race window
+		mu.Lock()
+		seen[evt.EventID]++
+		mu.Unlock()
+		writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+	}))
+	defer shell.Close()
+	sc := testSidecar(shell.URL)
+	sc.cfg.spoolPath = t.TempDir() + "/spool.jsonl"
+	for _, id := range []string{"wa:a:1", "wa:a:2", "wa:a:3"} {
+		evt := sidecarEvent{EventID: id, Event: "message", JID: "1@s.whatsapp.net",
+			Payload: map[string]interface{}{"text": "halo"}}
+		if err := sc.spoolAppend(evt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sc.processSpool(context.Background())
+		}()
+	}
+	wg.Wait()
+	sc.processSpool(context.Background()) // drain anything TryLock skipped
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 3 {
+		t.Fatalf("emitted = %v, want 3 unique events", seen)
+	}
+	for id, n := range seen {
+		if n != 1 {
+			t.Errorf("event %s emitted %d times, want 1", id, n)
+		}
+	}
+	if left, _ := sc.spoolRead(); len(left) != 0 {
+		t.Errorf("spool not drained: %v", left)
+	}
+}
+
+func TestOutboxSendTimeoutBounded(t *testing.T) {
+	// Regression (Neon P2): a hung send must time out, not stall the
+	// outbox phase forever.
+	fs, shell := newFakeShell(t)
+	fs.outbox = []outboxItem{{ID: 9, JID: "628111@s.whatsapp.net", Text: "halo"}}
+	sc := testSidecar(shell.URL)
+	sc.cfg.sendTimeout = 20 * time.Millisecond
+	sc.ready = func() bool { return true }
+	sc.sendText = func(ctx context.Context, jid types.JID, text string) error {
+		<-ctx.Done() // hang until the send deadline fires
+		return ctx.Err()
+	}
+	done := make(chan error, 1)
+	go func() { done <- sc.processOutbox(context.Background()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("processOutbox hung past send timeout")
+	}
+	acks := fs.ackList("/sidecar/outbox/ack")
+	if len(acks) != 1 || acks[0].OK || acks[0].ID != 9 {
+		t.Errorf("acks = %+v, want one ok=false ack for id 9", acks)
+	}
+}
+
+func TestWorkersSpoolNotStarvedByBlockedOutbox(t *testing.T) {
+	// Regression (Neon P2): phases run concurrently, so a blocked
+	// outbox send cannot starve spool emit.
+	fs, shell := newFakeShell(t)
+	fs.outbox = []outboxItem{{ID: 5, JID: "628111@s.whatsapp.net", Text: "halo"}}
+	sc := testSidecar(shell.URL)
+	sc.cfg.spoolPath = t.TempDir() + "/spool.jsonl"
+	sc.cfg.sendTimeout = 10 * time.Second
+	sc.ready = func() bool { return true }
+	release := make(chan struct{})
+	sc.sendText = func(ctx context.Context, jid types.JID, text string) error {
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	evt := sidecarEvent{EventID: "wa:b:1", Event: "message", JID: "1@s.whatsapp.net",
+		Payload: map[string]interface{}{"text": "halo"}}
+	if err := sc.spoolAppend(evt); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go sc.runWorkers(ctx)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		fs.mu.Lock()
+		n := len(fs.events)
+		fs.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("spool event starved by blocked outbox send")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(release)
+}

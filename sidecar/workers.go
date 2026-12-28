@@ -80,6 +80,14 @@ func ackError(err error) string {
 // Blood shell. Response bodies are capped; errors never carry the
 // request payload.
 func (sc *sidecar) bloodDo(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+	// Bound every shell call even if the caller ctx has no deadline
+	// and the configured client has no Timeout: a hung shell must
+	// not stall a worker phase forever (Neon P2 starvation).
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
 	var rdr io.Reader
 	if body != nil {
 		rdr = bytes.NewReader(body)
@@ -92,7 +100,11 @@ func (sc *sidecar) bloodDo(ctx context.Context, method, path string, body []byte
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Authorization", "Bearer "+sc.cfg.token)
-	resp, err := sc.cfg.httpClient.Do(req)
+	client := sc.cfg.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -355,6 +367,14 @@ func (sc *sidecar) isReady() bool {
 }
 
 func (sc *sidecar) doSend(ctx context.Context, jid types.JID, text string) error {
+	// Bound the send: a hung whatsmeow SendMessage must not stall
+	// the outbox phase (and, pre-concurrency, every other phase).
+	timeout := sc.cfg.sendTimeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	if sc.sendText != nil {
 		return sc.sendText(ctx, jid, text)
 	}
@@ -364,10 +384,10 @@ func (sc *sidecar) doSend(ctx context.Context, jid types.JID, text string) error
 		return errNotReady
 	}
 	// Send bound to the generation lease: retirement cancels it.
-	sendCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(gctx, cancel)
+	sendCtx, cancelSend := context.WithCancel(ctx)
+	stop := context.AfterFunc(gctx, cancelSend)
 	defer stop()
-	defer cancel()
+	defer cancelSend()
 	_, err := c.SendMessage(sendCtx, jid, &waE2E.Message{Conversation: proto.String(text)})
 	if err != nil && gctx.Err() != nil {
 		return errNotReady
@@ -489,6 +509,14 @@ func convertMessage(v *events.Message) (sidecarEvent, bool) {
 
 var spoolMu sync.Mutex
 
+// spoolProcessMu serializes processSpool: it is called both by the
+// poll loop and per incoming message (go processSpool), and the
+// per-operation spoolMu alone let two processors read the same
+// events, POST duplicates, and race spoolRemove's shared .tmp file
+// (Neon P2). TryLock: a concurrent caller returns immediately; the
+// active processor (or next poll) drains the spool.
+var spoolProcessMu sync.Mutex
+
 func (sc *sidecar) spoolFile() string {
 	if sc.cfg.spoolPath != "" {
 		return sc.cfg.spoolPath
@@ -608,12 +636,19 @@ func (sc *sidecar) spoolRemove(eventID string) error {
 // processSpool POSTs spooled events in order; stops at first
 // failure (shell down) and leaves the rest for the next poll.
 func (sc *sidecar) processSpool(ctx context.Context) {
+	if !spoolProcessMu.TryLock() {
+		return
+	}
+	defer spoolProcessMu.Unlock()
 	events, err := sc.spoolRead()
 	if err != nil {
 		log.Printf("spool read: %v", err)
 		return
 	}
-	for _, evt := range events {
+	for i, evt := range events {
+		if i >= maxPollItems {
+			break // bounded per poll; rest next poll
+		}
 		emitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		err := sc.bloodPost(emitCtx, "/sidecar/event", evt)
 		cancel()
@@ -630,28 +665,40 @@ func (sc *sidecar) processSpool(ctx context.Context) {
 	}
 }
 
-// runWorkers polls the Blood shell for pending deliveries + outbox
-// sends until ctx ends. Delivery runs regardless of WhatsApp login;
-// outbox only when the current client is connected + logged in.
+// runWorkers polls the Blood shell until ctx ends. Each phase runs
+// in its own goroutine so a slow phase (delivery retries with
+// backoff, a hung send, a large spool) cannot starve the others
+// (Neon P2); every phase's calls are individually time-bounded
+// (bloodDo, deliverOne attempts, doSend, spool emit). Delivery
+// runs regardless of WhatsApp login; outbox only when the current
+// client is connected + logged in.
 func (sc *sidecar) runWorkers(ctx context.Context) {
 	interval := sc.cfg.pollInterval
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		sc.processSpool(ctx)
-		if err := sc.processDeliveries(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("delivery poll: %v", err)
-		}
-		if err := sc.processOutbox(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("outbox poll: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
+	var wg sync.WaitGroup
+	phase := func(name string, fn func(context.Context) error) {
+		defer wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			if err := fn(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("%s poll: %v", name, err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
 	}
+	wg.Add(3)
+	go phase("spool", func(ctx context.Context) error {
+		sc.processSpool(ctx)
+		return nil
+	})
+	go phase("delivery", sc.processDeliveries)
+	go phase("outbox", sc.processOutbox)
+	wg.Wait()
 }
