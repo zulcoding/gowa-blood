@@ -13,8 +13,8 @@ import (
 func testSidecar(bloodURL string) *sidecar {
 	return &sidecar{
 		cfg: config{
-			bloodURL:   bloodURL,
-			token:      "dummy-token",
+			bloodURL:         bloodURL,
+			token:            "dummy-token",
 			heartbeat:        time.Second,
 			httpClient:       &http.Client{Timeout: 2 * time.Second},
 			pollInterval:     10 * time.Millisecond,
@@ -190,11 +190,11 @@ func TestLoggedInMaskedByTransport(t *testing.T) {
 
 func TestGenerationGuard(t *testing.T) {
 	sc := testSidecar("http://127.0.0.1:1")
-	sc.setClient(1, nil)
+	sc.setClient(1, nil, context.Background(), func() {})
 	if !sc.isCurrent(1) {
 		t.Error("gen1 should be current")
 	}
-	sc.setClient(2, nil)
+	sc.setClient(2, nil, context.Background(), func() {})
 	if sc.isCurrent(1) {
 		t.Error("retired gen1 must be rejected")
 	}
@@ -229,7 +229,7 @@ func TestPublishQRFilePrivateAtomic(t *testing.T) {
 
 func TestRetireInvalidatesGeneration(t *testing.T) {
 	sc := testSidecar("http://127.0.0.1:1")
-	sc.setClient(7, nil)
+	sc.setClient(7, nil, context.Background(), func() {})
 	sc.retire(7)
 	if sc.isCurrent(7) {
 		t.Error("retired generation must not be current during backoff")
@@ -238,7 +238,7 @@ func TestRetireInvalidatesGeneration(t *testing.T) {
 	if sc.withCurrent(7, func() { ran = true }) || ran {
 		t.Error("retired callback must not mutate state")
 	}
-	sc.setClient(8, nil)
+	sc.setClient(8, nil, context.Background(), func() {})
 	sc.retire(7) // stale retire must not kill current
 	if !sc.isCurrent(8) {
 		t.Error("stale retire killed current generation")

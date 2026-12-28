@@ -37,6 +37,7 @@ type config struct {
 	listen     string
 	dbPath     string
 	qrPNGPath  string
+	spoolPath  string
 	heartbeat  time.Duration
 	httpClient *http.Client
 	// Slice 3 worker tuning (fixed defaults; tests override).
@@ -54,11 +55,12 @@ func configFromEnv() config {
 		return def
 	}
 	return config{
-		bloodURL:   get("GOWA_BLOOD_URL", "http://127.0.0.1:18120"),
-		token:      get("GOWA_BLOOD_TOKEN", "dummy-token"),
-		listen:     get("SIDECAR_LISTEN", "127.0.0.1:18121"),
-		dbPath:     get("SIDECAR_DB", "sidecar-session.db"),
-		qrPNGPath:  get("SIDECAR_QR_PNG", "sidecar-qr.png"),
+		bloodURL:         get("GOWA_BLOOD_URL", "http://127.0.0.1:18120"),
+		token:            get("GOWA_BLOOD_TOKEN", "dummy-token"),
+		listen:           get("SIDECAR_LISTEN", "127.0.0.1:18121"),
+		dbPath:           get("SIDECAR_DB", "sidecar-session.db"),
+		qrPNGPath:        get("SIDECAR_QR_PNG", "sidecar-qr.png"),
+		spoolPath:        get("SIDECAR_SPOOL", "sidecar-spool.jsonl"),
 		heartbeat:        15 * time.Second,
 		httpClient:       &http.Client{Timeout: 5 * time.Second},
 		pollInterval:     2 * time.Second,
@@ -159,6 +161,8 @@ type sidecar struct {
 	clientMu sync.Mutex
 	client   *whatsmeow.Client
 	gen      uint64
+	genCtx   context.Context
+	genStop  context.CancelFunc
 	// Slice 3 seams (nil = real whatsmeow / guarded delivery client).
 	sendText       func(ctx context.Context, jid types.JID, text string) error
 	ready          func() bool
@@ -172,11 +176,16 @@ func signalWake(wake chan struct{}) {
 	}
 }
 
-func (sc *sidecar) setClient(gen uint64, c *whatsmeow.Client) {
+// setClient installs a generation with its lease context: retire()
+// cancels it, so async work started by this generation (message
+// emit, outbox send) cannot outlive retirement.
+func (sc *sidecar) setClient(gen uint64, c *whatsmeow.Client, ctx context.Context, stop context.CancelFunc) {
 	sc.clientMu.Lock()
 	defer sc.clientMu.Unlock()
 	sc.gen = gen
 	sc.client = c
+	sc.genCtx = ctx
+	sc.genStop = stop
 }
 
 // isCurrent rejects callbacks from retired clients of older attempts.
@@ -194,7 +203,22 @@ func (sc *sidecar) retire(gen uint64) {
 	if sc.gen == gen {
 		sc.gen = 0
 		sc.client = nil
+		if sc.genStop != nil {
+			sc.genStop()
+		}
+		sc.genCtx = nil
+		sc.genStop = nil
 	}
+}
+
+// genContext returns the lease context for gen, or nil if retired.
+func (sc *sidecar) genContext(gen uint64) context.Context {
+	sc.clientMu.Lock()
+	defer sc.clientMu.Unlock()
+	if sc.gen != gen {
+		return nil
+	}
+	return sc.genCtx
 }
 
 // withCurrent runs fn under clientMu iff gen is still current, making
@@ -496,10 +520,22 @@ func main() {
 		}
 		client.AddEventHandler(func(evt interface{}) {
 			if msg, ok := evt.(*events.Message); ok {
-				// Emit outside clientMu (it does HTTP); generation
-				// checked first so retired clients never emit.
-				if sc.isCurrent(gen) {
-					go sc.emitMessage(ctx, msg)
+				// Spool durably first (synchronous, generation-
+				// checked atomically), then POST bound to this
+				// generation's lease context. The spool worker
+				// retries with the stable event_id until Blood
+				// acks, so shell downtime cannot lose webhooks.
+				handled := sc.withCurrent(gen, func() {
+					if evt2, ok2 := convertMessage(msg); ok2 {
+						if err := sc.spoolAppend(evt2); err != nil {
+							log.Printf("spool append: %v", err)
+						}
+					}
+				})
+				if handled {
+					if gctx := sc.genContext(gen); gctx != nil {
+						go sc.processSpool(gctx)
+					}
 				}
 				return
 			}
@@ -569,8 +605,8 @@ func main() {
 				}
 				continue
 			}
-			sc.setClient(gen, client)
 			attemptCtx, cancelAttempt := context.WithCancel(ctx)
+			sc.setClient(gen, client, attemptCtx, cancelAttempt)
 			if client.Store.ID == nil {
 				qrChan, err := client.GetQRChannel(attemptCtx)
 				if err != nil {

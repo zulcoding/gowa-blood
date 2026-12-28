@@ -19,7 +19,10 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"go.mau.fi/whatsmeow"
@@ -94,9 +97,12 @@ func (sc *sidecar) bloodDo(ctx context.Context, method, path string, body []byte
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBloodBody))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBloodBody+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(data) > maxBloodBody {
+		return nil, fmt.Errorf("blood shell %s %s: response exceeds %d bytes (server pagination broken)", method, path, maxBloodBody)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return nil, fmt.Errorf("blood shell %s %s: %s", method, path, resp.Status)
@@ -353,10 +359,19 @@ func (sc *sidecar) doSend(ctx context.Context, jid types.JID, text string) error
 		return sc.sendText(ctx, jid, text)
 	}
 	gen, c := sc.currentClientGen()
-	if c == nil || !c.IsConnected() || !c.IsLoggedIn() || !sc.isCurrent(gen) {
+	gctx := sc.genContext(gen)
+	if c == nil || gctx == nil || !c.IsConnected() || !c.IsLoggedIn() {
 		return errNotReady
 	}
-	_, err := c.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(text)})
+	// Send bound to the generation lease: retirement cancels it.
+	sendCtx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(gctx, cancel)
+	defer stop()
+	defer cancel()
+	_, err := c.SendMessage(sendCtx, jid, &waE2E.Message{Conversation: proto.String(text)})
+	if err != nil && gctx.Err() != nil {
+		return errNotReady
+	}
 	return err
 }
 
@@ -467,15 +482,129 @@ func convertMessage(v *events.Message) (sidecarEvent, bool) {
 	}, true
 }
 
-func (sc *sidecar) emitMessage(ctx context.Context, v *events.Message) {
-	evt, ok := convertMessage(v)
-	if !ok {
+// ---- durable inbound spool ----
+// Events are appended (0600, fsync) before any POST attempt and
+// removed only after Blood accepts them. Retries reuse the stable
+// event_id; Blood dedupes and repairs missing delivery intents.
+
+var spoolMu sync.Mutex
+
+func (sc *sidecar) spoolFile() string {
+	if sc.cfg.spoolPath != "" {
+		return sc.cfg.spoolPath
+	}
+	return "sidecar-spool.jsonl"
+}
+
+func (sc *sidecar) spoolAppend(evt sidecarEvent) error {
+	line, err := json.Marshal(evt)
+	if err != nil {
+		return err
+	}
+	spoolMu.Lock()
+	defer spoolMu.Unlock()
+	f, err := os.OpenFile(sc.spoolFile(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Chmod(0o600); err != nil {
+		return err
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+func (sc *sidecar) spoolRead() ([]sidecarEvent, error) {
+	spoolMu.Lock()
+	defer spoolMu.Unlock()
+	data, err := os.ReadFile(sc.spoolFile())
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []sidecarEvent
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var evt sidecarEvent
+		if err := json.Unmarshal([]byte(line), &evt); err == nil && evt.EventID != "" {
+			out = append(out, evt)
+		}
+	}
+	return out, nil
+}
+
+// spoolRemove rewrites the spool without the acked event_id
+// (atomic temp+rename, 0600).
+func (sc *sidecar) spoolRemove(eventID string) error {
+	spoolMu.Lock()
+	defer spoolMu.Unlock()
+	data, err := os.ReadFile(sc.spoolFile())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var keep []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var evt sidecarEvent
+		if err := json.Unmarshal([]byte(line), &evt); err == nil && evt.EventID == eventID {
+			continue
+		}
+		keep = append(keep, line)
+	}
+	tmp := sc.spoolFile() + ".tmp"
+	content := ""
+	if len(keep) > 0 {
+		content = strings.Join(keep, "\n") + "\n"
+	}
+	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, sc.spoolFile()); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	_ = filepath.Base // keep import if unused elsewhere
+	return nil
+}
+
+// processSpool POSTs spooled events in order; stops at first
+// failure (shell down) and leaves the rest for the next poll.
+func (sc *sidecar) processSpool(ctx context.Context) {
+	events, err := sc.spoolRead()
+	if err != nil {
+		log.Printf("spool read: %v", err)
 		return
 	}
-	emitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	if err := sc.bloodPost(emitCtx, "/sidecar/event", evt); err != nil {
-		log.Printf("emit message event: %v", err)
+	for _, evt := range events {
+		emitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := sc.bloodPost(emitCtx, "/sidecar/event", evt)
+		cancel()
+		if err != nil {
+			if ctx.Err() == nil {
+				log.Printf("emit spooled event (will retry): %v", err)
+			}
+			return
+		}
+		if err := sc.spoolRemove(evt.EventID); err != nil {
+			log.Printf("spool remove: %v", err)
+			return
+		}
 	}
 }
 
@@ -490,6 +619,7 @@ func (sc *sidecar) runWorkers(ctx context.Context) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
+		sc.processSpool(ctx)
 		if err := sc.processDeliveries(ctx); err != nil && ctx.Err() == nil {
 			log.Printf("delivery poll: %v", err)
 		}

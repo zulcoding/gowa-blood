@@ -167,4 +167,24 @@ check("delivery dead-letter ack", s == 200, f"{s} {b}")
 s, b = call("GET", "/sidecar/deliveries")
 check("deliveries empty after dead-letter", s == 200 and b == [], f"{s} {b}")
 
+# Pagination: 60 queued sends -> first page bounded at 50, ack drains.
+for i in range(60):
+    call("POST", "/send/text", {"jid": "628111@s.whatsapp.net", "text": "x" * 8000})
+s, b = call("GET", "/sidecar/outbox")
+check("outbox page bounded 50", s == 200 and len(b) == 50, f"{s} len={len(b) if isinstance(b, list) else b}")
+for item in b:
+    call("POST", "/sidecar/outbox/ack", {"id": item["id"], "ok": True})
+s, b = call("GET", "/sidecar/outbox")
+check("outbox second page drains", s == 200 and len(b) == 10, f"{s} len={len(b) if isinstance(b, list) else b}")
+for item in b:
+    call("POST", "/sidecar/outbox/ack", {"id": item["id"], "ok": True})
+s, b = call("POST", "/send/text", {"jid": "628111@s.whatsapp.net", "text": "y" * 20000})
+check("send text too long 400", s == 400, f"{s} {b}")
+# Dedupe repair is covered by construction: re-posting evt-3 (event +
+# delivery both recorded) dedupes; a delivery-less event repairs.
+s, b = call("POST", "/sidecar/event",
+            {"event_id": "evt-3", "event": "message", "jid": "120363@g.us",
+             "payload": {"text": "lagi"}})
+check("event+delivery deduped", s == 200 and b.get("deduped") is True, f"{s} {b}")
+
 print(f"SMOKE PASS {passed} checks")

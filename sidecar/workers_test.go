@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -345,10 +346,63 @@ func TestConvertAndEmitMessage(t *testing.T) {
 
 	fs, shell := newFakeShell(t)
 	sc := testSidecar(shell.URL)
-	sc.emitMessage(context.Background(), msg)
+	sc.cfg.spoolPath = t.TempDir() + "/spool.jsonl"
+	if err := sc.spoolAppend(evt); err != nil {
+		t.Fatal(err)
+	}
+	sc.processSpool(context.Background())
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if len(fs.events) != 1 || fs.events[0].EventID != evt.EventID {
 		t.Errorf("emitted = %+v", fs.events)
+	}
+}
+
+func TestSpoolRetryAfterShellDown(t *testing.T) {
+	// Shell down: event stays spooled, nothing lost.
+	sc := testSidecar("http://127.0.0.1:1")
+	sc.cfg.spoolPath = t.TempDir() + "/spool.jsonl"
+	evt := sidecarEvent{EventID: "wa:x:1", Event: "message", JID: "1@s.whatsapp.net",
+		Payload: map[string]interface{}{"text": "halo"}}
+	if err := sc.spoolAppend(evt); err != nil {
+		t.Fatal(err)
+	}
+	sc.processSpool(context.Background())
+	left, err := sc.spoolRead()
+	if err != nil || len(left) != 1 {
+		t.Fatalf("spool after failed emit = %v, %v", left, err)
+	}
+	// Shell up: same stable event_id delivered, spool drained.
+	fs, shell := newFakeShell(t)
+	sc.cfg.bloodURL = shell.URL
+	sc.processSpool(context.Background())
+	left, _ = sc.spoolRead()
+	if len(left) != 0 {
+		t.Fatalf("spool not drained: %v", left)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if len(fs.events) != 1 || fs.events[0].EventID != "wa:x:1" {
+		t.Errorf("events = %+v", fs.events)
+	}
+	fi, err := os.Stat(sc.cfg.spoolPath)
+	if err == nil && fi.Mode().Perm() != 0o600 {
+		t.Errorf("spool mode = %o", fi.Mode().Perm())
+	}
+}
+
+func TestRetireCancelsGenerationLease(t *testing.T) {
+	sc := testSidecar("http://127.0.0.1:1")
+	ctx, cancel := context.WithCancel(context.Background())
+	sc.setClient(3, nil, ctx, cancel)
+	if sc.genContext(3) == nil {
+		t.Fatal("lease missing")
+	}
+	sc.retire(3)
+	if ctx.Err() == nil {
+		t.Error("retire must cancel generation lease")
+	}
+	if sc.genContext(3) != nil {
+		t.Error("retired generation must have no lease")
 	}
 }
