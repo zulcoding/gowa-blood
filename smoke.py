@@ -193,4 +193,24 @@ s, b = call("POST", "/sidecar/event",
              "payload": {"text": "lagi"}})
 check("event+delivery deduped", s == 200 and b.get("deduped") is True, f"{s} {b}")
 
+# Filtered event is terminal: evt-filtered was filtered under
+# events_csv=message; widen config, retransmit with changed payload,
+# still deduped with no delivery created.
+s, b = call("POST", "/sidecar/event",
+            {"event_id": "evt-filtered", "event": "receipt", "jid": "628111@s.whatsapp.net",
+             "payload": {"x": 1}})
+check("receipt filtered", s == 202 and b.get("delivery") == "filtered", f"{s} {b}")
+s, b = call("POST", "/webhook/config",
+            {"url": "http://127.0.0.1:3003/api/webhook/gowa", "events_csv": ""})
+s, b = call("POST", "/sidecar/event",
+            {"event_id": "evt-filtered", "event": "receipt", "jid": "628111@s.whatsapp.net",
+             "payload": {"x": 2}})
+check("filtered retransmit deduped no repair", s == 200 and b.get("deduped") is True, f"{s} {b}")
+s, b = call("GET", "/sidecar/deliveries")
+check("no delivery from filtered retransmit", s == 200 and b == [], f"{s} {b}")
+s, b = call("POST", "/sidecar/event",
+            {"event_id": "evt-big", "event": "message", "jid": "628111@s.whatsapp.net",
+             "payload": {"text": "z" * 70000}})
+check("oversized payload 400", s == 400, f"{s} {b}")
+
 print(f"SMOKE PASS {passed} checks")

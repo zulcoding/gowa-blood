@@ -214,15 +214,22 @@ fn sidecar_event(req: http.Request) -> (u16, str)
     if event_id.len() == 0 || event.len() == 0 {
         return (400, err_json("event_id and event must be non-empty"))
     }
+    if event_id.len() > 512 || event.len() > 128 || jid.len() > 256 {
+        return (400, err_json("event_id/event/jid too long"))
+    }
     // Payload: raw JSON of the payload field, or "{}" when absent.
     let payload = "{}"
     if field_cursor(cur, "payload") is .Some(p) {
         payload = try { std.text.from_utf8_slice(p.raw()?)? } catch { _ => "{}" }
     }
-    // Dedupe, but repair: if a previous attempt appended the event
-    // and then failed before the delivery intent, a retry must
-    // create the missing delivery instead of deduping into loss.
-    let seen_event = false
+    if payload.len() > 65536 {
+        return (400, err_json("payload too long (max 65536 bytes)"))
+    }
+    // Dedupe with persisted disposition: repair ONLY an explicitly
+    // incomplete pending_delivery intent, from the ORIGINAL stored
+    // payload + config snapshot. Filtered / no-webhook events stay
+    // terminal even if config changes or retry payload differs.
+    let seen_line = ""
     let seen_delivery = false
     for line in lines_of(read_all()) {
         let k = kind_of(line.clone())
@@ -230,38 +237,32 @@ fn sidecar_event(req: http.Request) -> (u16, str)
             let seen = try { std.json.Cursor.new(std.bytes.of_str(line.clone())).str_or("event_id", "")? } catch { _ => "" }
             if seen == event_id {
                 if k == "event" {
-                    seen_event = true
+                    seen_line = line.clone()
                 } else {
                     seen_delivery = true
                 }
             }
         }
     }
-    if seen_event && seen_delivery {
-        return (200, "{\"deduped\":true}")
+    if seen_line.len() > 0 {
+        if seen_delivery {
+            return (200, "{\"deduped\":true}")
+        }
+        let sc = std.json.Cursor.new(std.bytes.of_str(seen_line.clone()))
+        let disposition = try { sc.str_or("disposition", "")? } catch { _ => "" }
+        if disposition != "pending_delivery" {
+            return (200, "{\"deduped\":true}")
+        }
+        let orig_event = try { sc.str_or("event", event.clone())? } catch { _ => event.clone() }
+        let orig_url = try { sc.str_or("webhook_url", "")? } catch { _ => "" }
+        let orig_payload = "{}"
+        if field_cursor(sc, "payload") is .Some(p) {
+            orig_payload = try { std.text.from_utf8_slice(p.raw()?)? } catch { _ => "{}" }
+        }
+        return create_delivery(event_id, orig_event, orig_payload, orig_url, true)
     }
-    if seen_event {
-        return finish_delivery(event_id, event, payload, true)
-    }
-    let rec = "{\"kind\":\"event\",\"event_id\":"
-    rec.push(std.json.encode(event_id.clone()))
-    rec.push(",\"event\":")
-    rec.push(std.json.encode(event.clone()))
-    rec.push(",\"jid\":")
-    rec.push(std.json.encode(jid))
-    rec.push(",\"payload\":")
-    rec.push(payload.clone())
-    rec.push("}")
-    if !append_line(rec) {
-        return (500, err_json("storage write failed"))
-    }
-    finish_delivery(event_id, event, payload, false)
-}
-
-fn finish_delivery(event_id: str, event: str, payload: str, repaired: bool) -> (u16, str)
-    needs { std.sys.Fs, std.sys.Env }
-{
-    // Event filter from webhook config (empty csv = all events).
+    // Decide disposition from CURRENT config, persist it with the
+    // event (config snapshot), then create delivery if pending.
     let cfg_line = last_of_kind("webhook_config")
     let cfg_url = ""
     let cfg_events = ""
@@ -270,10 +271,10 @@ fn finish_delivery(event_id: str, event: str, payload: str, repaired: bool) -> (
         cfg_url = try { cfg.str_or("url", "")? } catch { _ => "" }
         cfg_events = try { cfg.str_or("events_csv", "")? } catch { _ => "" }
     }
+    let disposition = "pending_delivery"
     if cfg_url.len() == 0 {
-        return (202, "{\"accepted\":true,\"delivery\":\"no_webhook_configured\"}")
-    }
-    if cfg_events.len() > 0 {
+        disposition = "no_webhook_configured"
+    } else if cfg_events.len() > 0 {
         let allowed = false
         for name in cfg_events.split(",") {
             if name == event {
@@ -281,11 +282,39 @@ fn finish_delivery(event_id: str, event: str, payload: str, repaired: bool) -> (
             }
         }
         if !allowed {
-            return (202, "{\"accepted\":true,\"delivery\":\"filtered\"}")
+            disposition = "filtered"
         }
     }
+    let rec = "{\"kind\":\"event\",\"event_id\":"
+    rec.push(std.json.encode(event_id.clone()))
+    rec.push(",\"event\":")
+    rec.push(std.json.encode(event.clone()))
+    rec.push(",\"jid\":")
+    rec.push(std.json.encode(jid))
+    rec.push(",\"disposition\":")
+    rec.push(std.json.encode(disposition.clone()))
+    rec.push(",\"webhook_url\":")
+    rec.push(std.json.encode(cfg_url.clone()))
+    rec.push(",\"payload\":")
+    rec.push(payload.clone())
+    rec.push("}")
+    if !append_line(rec) {
+        return (500, err_json("storage write failed"))
+    }
+    if disposition != "pending_delivery" {
+        let out = "{\"accepted\":true,\"delivery\":"
+        out.push(std.json.encode(disposition))
+        out.push("}")
+        return (202, out)
+    }
+    create_delivery(event_id, event, payload, cfg_url, false)
+}
+
+fn create_delivery(event_id: str, event: str, payload: str, cfg_url: str, repaired: bool) -> (u16, str)
+    needs { std.sys.Fs, std.sys.Env }
+{
     let did = next_id("delivery")
-    let sig = hmac_hex(webhook_secret(), payload)
+    let sig = hmac_hex(webhook_secret(), payload.clone())
     let drec = "{\"kind\":\"delivery\",\"id\":"
     drec.push(std.text.show(did))
     drec.push(",\"event_id\":")
@@ -295,7 +324,7 @@ fn finish_delivery(event_id: str, event: str, payload: str, repaired: bool) -> (
     drec.push(",\"url\":")
     drec.push(std.json.encode(cfg_url))
     drec.push(",\"payload\":")
-    drec.push(payload.clone())
+    drec.push(payload)
     drec.push(",\"signature\":\"sha256=")
     drec.push(sig)
     drec.push("\",\"status\":\"recorded\"}")

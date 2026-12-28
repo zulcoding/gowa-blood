@@ -568,10 +568,28 @@ func (sc *sidecar) spoolRemove(eventID string) error {
 	if len(keep) > 0 {
 		content = strings.Join(keep, "\n") + "\n"
 	}
-	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
+	// Crash-safe replace: fsync temp before rename, fsync parent
+	// dir after, so a crash cannot lose fsynced unacked records.
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -579,8 +597,12 @@ func (sc *sidecar) spoolRemove(eventID string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	_ = filepath.Base // keep import if unused elsewhere
-	return nil
+	dir, err := os.Open(filepath.Dir(sc.spoolFile()))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 // processSpool POSTs spooled events in order; stops at first
