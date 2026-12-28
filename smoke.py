@@ -113,4 +113,104 @@ check("send empty jid 400", s == 400, f"{s} {b}")
 s, b = call("GET", "/sidecar/outbox")
 check("outbox poll", s == 200 and len(b) == 1 and b[0]["text"] == "balas", f"{s} {b}")
 
+# Slice 3 pending/ack contract (fake sidecar): pending carries exact
+# payload + signature; ack removes from pending; unknown id 404;
+# duplicate ack idempotent; missing ok 400 (never silently false).
+s, b = call("GET", "/sidecar/deliveries")
+check("delivery pending with payload", s == 200 and len(b) == 1
+      and b[0]["payload"]["text"] == "halo"
+      and b[0]["signature"].startswith("sha256="), f"{s} {b}")
+
+s, b = call("POST", "/sidecar/deliveries/ack", {"id": 999, "ok": True})
+check("delivery ack unknown 404", s == 404, f"{s} {b}")
+
+s, b = call("POST", "/sidecar/deliveries/ack", {"id": 1})
+check("delivery ack missing ok 400", s == 400, f"{s} {b}")
+
+s, b = call("POST", "/sidecar/deliveries/ack",
+            {"id": 1, "ok": True, "attempts": 2})
+check("delivery ack ok", s == 200 and b.get("acked") is True, f"{s} {b}")
+
+s, b = call("GET", "/sidecar/deliveries")
+check("delivery pending empty after ack", s == 200 and b == [], f"{s} {b}")
+
+s, b = call("POST", "/sidecar/deliveries/ack", {"id": 1, "ok": True})
+check("delivery ack duplicate deduped", s == 200 and b.get("deduped") is True,
+      f"{s} {b}")
+
+s, b = call("POST", "/sidecar/outbox/ack", {"id": 1, "ok": True})
+check("outbox ack ok", s == 200 and b.get("acked") is True, f"{s} {b}")
+
+s, b = call("GET", "/sidecar/outbox")
+check("outbox pending empty after ack", s == 200 and b == [], f"{s} {b}")
+
+s, b = call("POST", "/sidecar/outbox/ack", {"id": 999, "ok": False})
+check("outbox ack unknown 404", s == 404, f"{s} {b}")
+
+# Dead-letter path: ok=false ack also removes from pending (no
+# infinite retry); the error is recorded in the JSONL ack record.
+s, b = call("POST", "/send/text", {"jid": "bad-jid", "text": "x"})
+check("send queued 2", s == 202 and b["id"] == 2, f"{s} {b}")
+s, b = call("POST", "/sidecar/outbox/ack",
+            {"id": 2, "ok": False, "error": "invalid jid"})
+check("outbox dead-letter ack", s == 200, f"{s} {b}")
+s, b = call("GET", "/sidecar/outbox")
+check("outbox empty after dead-letter", s == 200 and b == [], f"{s} {b}")
+
+s, b = call("POST", "/sidecar/event",
+            {"event_id": "evt-3", "event": "message", "jid": "120363@g.us",
+             "payload": {"from": "628111@s.whatsapp.net", "text": "lagi"}})
+check("event 3 delivery", s == 202 and b.get("delivery_id") == 2, f"{s} {b}")
+s, b = call("POST", "/sidecar/deliveries/ack",
+            {"id": 2, "ok": False, "attempts": 5, "error": "receiver 502"})
+check("delivery dead-letter ack", s == 200, f"{s} {b}")
+s, b = call("GET", "/sidecar/deliveries")
+check("deliveries empty after dead-letter", s == 200 and b == [], f"{s} {b}")
+
+# Pagination: 60 queued sends -> first page bounded at 50, ack drains.
+for i in range(60):
+    call("POST", "/send/text", {"jid": "628111@s.whatsapp.net", "text": "x" * 8000})
+drained = 0
+pages = 0
+while True:
+    s, b = call("GET", "/sidecar/outbox")
+    if not b:
+        break
+    pages += 1
+    check(f"outbox page {pages} bounded", s == 200 and 0 < len(b) <= 50,
+          f"{s} len={len(b)}")
+    drained += len(b)
+    for item in b:
+        call("POST", "/sidecar/outbox/ack", {"id": item["id"], "ok": True})
+check("outbox backlog fully drains", drained == 60 and pages >= 2,
+      f"drained={drained} pages={pages}")
+s, b = call("POST", "/send/text", {"jid": "628111@s.whatsapp.net", "text": "y" * 20000})
+check("send text too long 400", s == 400, f"{s} {b}")
+# Dedupe repair is covered by construction: re-posting evt-3 (event +
+# delivery both recorded) dedupes; a delivery-less event repairs.
+s, b = call("POST", "/sidecar/event",
+            {"event_id": "evt-3", "event": "message", "jid": "120363@g.us",
+             "payload": {"text": "lagi"}})
+check("event+delivery deduped", s == 200 and b.get("deduped") is True, f"{s} {b}")
+
+# Filtered event is terminal: evt-filtered was filtered under
+# events_csv=message; widen config, retransmit with changed payload,
+# still deduped with no delivery created.
+s, b = call("POST", "/sidecar/event",
+            {"event_id": "evt-filtered", "event": "receipt", "jid": "628111@s.whatsapp.net",
+             "payload": {"x": 1}})
+check("receipt filtered", s == 202 and b.get("delivery") == "filtered", f"{s} {b}")
+s, b = call("POST", "/webhook/config",
+            {"url": "http://127.0.0.1:3003/api/webhook/gowa", "events_csv": ""})
+s, b = call("POST", "/sidecar/event",
+            {"event_id": "evt-filtered", "event": "receipt", "jid": "628111@s.whatsapp.net",
+             "payload": {"x": 2}})
+check("filtered retransmit deduped no repair", s == 200 and b.get("deduped") is True, f"{s} {b}")
+s, b = call("GET", "/sidecar/deliveries")
+check("no delivery from filtered retransmit", s == 200 and b == [], f"{s} {b}")
+s, b = call("POST", "/sidecar/event",
+            {"event_id": "evt-big", "event": "message", "jid": "628111@s.whatsapp.net",
+             "payload": {"text": "z" * 70000}})
+check("oversized payload 400", s == 400, f"{s} {b}")
+
 print(f"SMOKE PASS {passed} checks")

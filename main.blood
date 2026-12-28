@@ -1,11 +1,13 @@
 namespace gw
 
-// gowa-blood slice 0/1 skeleton: Blood owns REST API, auth, webhook config,
-// HMAC signing, dedupe and storage (JSONL for now; bsqlite probe in AUDIT.md).
-// The WhatsApp protocol lives in a sidecar (Go whatsmeow picked in AUDIT.md);
-// this skeleton talks to a FAKE sidecar over the same loopback-HTTP contract:
-//   sidecar -> Blood : POST /sidecar/status, POST /sidecar/event
-//   Blood -> sidecar : GET  /sidecar/outbox (sidecar polls queued sends)
+// gowa-blood: Blood owns REST API, auth, webhook config, HMAC signing,
+// dedupe and storage (JSONL for now; bsqlite probe in AUDIT.md). The
+// WhatsApp protocol + outbound HTTP delivery live in the Go whatsmeow
+// sidecar (AUDIT.md; Blood TLS unaudited) over loopback HTTP:
+//   sidecar -> Blood : POST /sidecar/status, POST /sidecar/event,
+//                      POST /sidecar/outbox/ack, POST /sidecar/deliveries/ack
+//   Blood -> sidecar : GET  /sidecar/outbox, GET /sidecar/deliveries
+//                      (pending = no ack record; at-least-once)
 // Spike only: dummy token/secret, sacrificial number later, never Kira,
 // wacall OFF, live GOWA/wac untouched. Blood 0.0.24 pre-alpha, TLS/crypto
 // unaudited; loopback only.
@@ -200,7 +202,8 @@ fn list_kind(kind: str) -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 // POST /sidecar/event: dedupe by event_id, event filter, record a signed
-// delivery intent. Actual HTTP delivery + retry/backoff is slice 3.
+// delivery intent (exact payload bytes + signature + url); the Go
+// sidecar performs HTTP delivery + retry (slice 3, workers.go).
 fn sidecar_event(req: http.Request) -> (u16, str)
     needs { std.sys.Fs, std.sys.Env }
 {
@@ -211,32 +214,55 @@ fn sidecar_event(req: http.Request) -> (u16, str)
     if event_id.len() == 0 || event.len() == 0 {
         return (400, err_json("event_id and event must be non-empty"))
     }
+    if event_id.len() > 512 || event.len() > 128 || jid.len() > 256 {
+        return (400, err_json("event_id/event/jid too long"))
+    }
     // Payload: raw JSON of the payload field, or "{}" when absent.
     let payload = "{}"
     if field_cursor(cur, "payload") is .Some(p) {
         payload = try { std.text.from_utf8_slice(p.raw()?)? } catch { _ => "{}" }
     }
+    if payload.len() > 65536 {
+        return (400, err_json("payload too long (max 65536 bytes)"))
+    }
+    // Dedupe with persisted disposition: repair ONLY an explicitly
+    // incomplete pending_delivery intent, from the ORIGINAL stored
+    // payload + config snapshot. Filtered / no-webhook events stay
+    // terminal even if config changes or retry payload differs.
+    let seen_line = ""
+    let seen_delivery = false
     for line in lines_of(read_all()) {
-        if kind_of(line.clone()) == "event" {
+        let k = kind_of(line.clone())
+        if k == "event" || k == "delivery" {
             let seen = try { std.json.Cursor.new(std.bytes.of_str(line.clone())).str_or("event_id", "")? } catch { _ => "" }
             if seen == event_id {
-                return (200, "{\"deduped\":true}")
+                if k == "event" {
+                    seen_line = line.clone()
+                } else {
+                    seen_delivery = true
+                }
             }
         }
     }
-    let rec = "{\"kind\":\"event\",\"event_id\":"
-    rec.push(std.json.encode(event_id.clone()))
-    rec.push(",\"event\":")
-    rec.push(std.json.encode(event.clone()))
-    rec.push(",\"jid\":")
-    rec.push(std.json.encode(jid))
-    rec.push(",\"payload\":")
-    rec.push(payload.clone())
-    rec.push("}")
-    if !append_line(rec) {
-        return (500, err_json("storage write failed"))
+    if seen_line.len() > 0 {
+        if seen_delivery {
+            return (200, "{\"deduped\":true}")
+        }
+        let sc = std.json.Cursor.new(std.bytes.of_str(seen_line.clone()))
+        let disposition = try { sc.str_or("disposition", "")? } catch { _ => "" }
+        if disposition != "pending_delivery" {
+            return (200, "{\"deduped\":true}")
+        }
+        let orig_event = try { sc.str_or("event", event.clone())? } catch { _ => event.clone() }
+        let orig_url = try { sc.str_or("webhook_url", "")? } catch { _ => "" }
+        let orig_payload = "{}"
+        if field_cursor(sc, "payload") is .Some(p) {
+            orig_payload = try { std.text.from_utf8_slice(p.raw()?)? } catch { _ => "{}" }
+        }
+        return create_delivery(event_id, orig_event, orig_payload, orig_url, true)
     }
-    // Event filter from webhook config (empty csv = all events).
+    // Decide disposition from CURRENT config, persist it with the
+    // event (config snapshot), then create delivery if pending.
     let cfg_line = last_of_kind("webhook_config")
     let cfg_url = ""
     let cfg_events = ""
@@ -245,10 +271,10 @@ fn sidecar_event(req: http.Request) -> (u16, str)
         cfg_url = try { cfg.str_or("url", "")? } catch { _ => "" }
         cfg_events = try { cfg.str_or("events_csv", "")? } catch { _ => "" }
     }
+    let disposition = "pending_delivery"
     if cfg_url.len() == 0 {
-        return (202, "{\"accepted\":true,\"delivery\":\"no_webhook_configured\"}")
-    }
-    if cfg_events.len() > 0 {
+        disposition = "no_webhook_configured"
+    } else if cfg_events.len() > 0 {
         let allowed = false
         for name in cfg_events.split(",") {
             if name == event {
@@ -256,11 +282,39 @@ fn sidecar_event(req: http.Request) -> (u16, str)
             }
         }
         if !allowed {
-            return (202, "{\"accepted\":true,\"delivery\":\"filtered\"}")
+            disposition = "filtered"
         }
     }
+    let rec = "{\"kind\":\"event\",\"event_id\":"
+    rec.push(std.json.encode(event_id.clone()))
+    rec.push(",\"event\":")
+    rec.push(std.json.encode(event.clone()))
+    rec.push(",\"jid\":")
+    rec.push(std.json.encode(jid))
+    rec.push(",\"disposition\":")
+    rec.push(std.json.encode(disposition.clone()))
+    rec.push(",\"webhook_url\":")
+    rec.push(std.json.encode(cfg_url.clone()))
+    rec.push(",\"payload\":")
+    rec.push(payload.clone())
+    rec.push("}")
+    if !append_line(rec) {
+        return (500, err_json("storage write failed"))
+    }
+    if disposition != "pending_delivery" {
+        let out = "{\"accepted\":true,\"delivery\":"
+        out.push(std.json.encode(disposition))
+        out.push("}")
+        return (202, out)
+    }
+    create_delivery(event_id, event, payload, cfg_url, false)
+}
+
+fn create_delivery(event_id: str, event: str, payload: str, cfg_url: str, repaired: bool) -> (u16, str)
+    needs { std.sys.Fs, std.sys.Env }
+{
     let did = next_id("delivery")
-    let sig = hmac_hex(webhook_secret(), payload)
+    let sig = hmac_hex(webhook_secret(), payload.clone())
     let drec = "{\"kind\":\"delivery\",\"id\":"
     drec.push(std.text.show(did))
     drec.push(",\"event_id\":")
@@ -269,6 +323,8 @@ fn sidecar_event(req: http.Request) -> (u16, str)
     drec.push(std.json.encode(event))
     drec.push(",\"url\":")
     drec.push(std.json.encode(cfg_url))
+    drec.push(",\"payload\":")
+    drec.push(payload)
     drec.push(",\"signature\":\"sha256=")
     drec.push(sig)
     drec.push("\",\"status\":\"recorded\"}")
@@ -277,8 +333,114 @@ fn sidecar_event(req: http.Request) -> (u16, str)
     }
     let out = "{\"accepted\":true,\"delivery_id\":"
     out.push(std.text.show(did))
+    if repaired {
+        out.push(",\"repaired\":true")
+    }
     out.push("}")
     (202, out)
+}
+
+// Pending = record with no ack record of the matching ack kind.
+// Ack kinds: outbox_ack {id,ok,error}, delivery_ack {id,ok,attempts,error}.
+fn acked_ids(ack_kind: str) -> Vec<u64> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<u64> = []
+    for line in lines_of(read_all()) {
+        if kind_of(line.clone()) == ack_kind {
+            let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+            out.push(try { cur.u64_or("id", 0)? } catch { _ => 0 })
+        }
+    }
+    out
+}
+
+// Bounded page: at most 50 items and ~256KiB per response so a large
+// backlog can always drain (worker body cap is 1MiB). The first
+// pending item is always included even if oversized, so one big
+// record cannot block the queue forever.
+fn list_pending(kind: str, ack_kind: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let acked = acked_ids(ack_kind)
+    let out = "["
+    let first = true
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for line in lines_of(read_all()) {
+        if kind_of(line.clone()) == kind {
+            let cur = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+            let id = try { cur.u64_or("id", 0)? } catch { _ => 0 }
+            let done = false
+            for a in acked {
+                if a == id {
+                    done = true
+                }
+            }
+            if !done && count < 50 && (first || bytes + line.len() <= 262144) {
+                if first {
+                    first = false
+                } else {
+                    out.push(",")
+                }
+                bytes += line.len() + 1
+                count += 1
+                out.push(line)
+            }
+        }
+    }
+    out.push("]")
+    out
+}
+
+// Ack contract: id must name an existing target record (unknown ->
+// 404), ok must be an explicit bool (missing/wrong type -> 400, never
+// silently false), a duplicate ack is idempotent (200 deduped, no
+// second record). Acked ids leave the pending list and survive
+// restart via the JSONL ack record.
+fn ack(req: http.Request, ack_kind: str, target_kind: str) -> (u16, str) needs { std.sys.Fs, std.sys.Env } {
+    let cur = body_cursor(req) ?? return (400, err_json("body must be a JSON object"))
+    let idf = field_cursor(cur, "id") ?? return (400, err_json("id (number) required"))
+    let id = try { idf.as_u64()? } catch { _ => return (400, err_json("id (number) required")) }
+    if id == 0 {
+        return (400, err_json("id must be non-zero"))
+    }
+    let okf = field_cursor(cur, "ok") ?? return (400, err_json("ok (bool) required"))
+    let ok_val = try { okf.as_bool()? } catch { _ => return (400, err_json("ok (bool) required")) }
+    let attempts: u64 = 0
+    if field_cursor(cur, "attempts") is .Some(af) {
+        attempts = try { af.as_u64()? } catch { _ => return (400, err_json("attempts (number) invalid")) }
+    }
+    let found = false
+    for line in lines_of(read_all()) {
+        if kind_of(line.clone()) == target_kind {
+            let cur2 = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+            let mid = try { cur2.u64_or("id", 0)? } catch { _ => 0 }
+            if mid == id {
+                found = true
+            }
+        }
+    }
+    if !found {
+        return (404, err_json("unknown id"))
+    }
+    let acked = acked_ids(ack_kind)
+    for a in acked {
+        if a == id {
+            return (200, "{\"acked\":true,\"deduped\":true}")
+        }
+    }
+    let rec = "{\"kind\":"
+    rec.push(std.json.encode(ack_kind))
+    rec.push(",\"id\":")
+    rec.push(std.text.show(id))
+    rec.push(",\"ok\":")
+    rec.push(if ok_val { "true" } else { "false" })
+    rec.push(",\"attempts\":")
+    rec.push(std.text.show(attempts))
+    rec.push(",\"error\":")
+    rec.push(std.json.encode(req_str(cur, "error") ?? ""))
+    rec.push("}")
+    if !append_line(rec) {
+        return (500, err_json("storage write failed"))
+    }
+    (200, "{\"acked\":true}")
 }
 
 // ---------- HTTP layer ----------
@@ -300,6 +462,9 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
         b.add(.Get, "/sidecar/outbox", 6)?
         b.add(.Get, "/webhook/deliveries", 7)?
         b.add(.Post, "/sidecar/status", 8)?
+        b.add(.Post, "/sidecar/outbox/ack", 9)?
+        b.add(.Get, "/sidecar/deliveries", 10)?
+        b.add(.Post, "/sidecar/deliveries/ack", 11)?
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -321,6 +486,9 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
                 let text = req_str(cur, "text") ?? return http.Outcome.Reply(json_response(400, err_json("text (string) required")))
                 if jid.len() == 0 || text.len() == 0 {
                     return http.Outcome.Reply(json_response(400, err_json("jid and text must be non-empty")))
+                }
+                if text.len() > 16384 {
+                    return http.Outcome.Reply(json_response(400, err_json("text too long (max 16384 bytes)")))
                 }
                 let oid = next_id("outbox")
                 let rec = "{\"kind\":\"outbox\",\"id\":"
@@ -360,7 +528,7 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
                 let (status, out) = sidecar_event(req)
                 http.Outcome.Reply(json_response(status, out))
             }
-            6 => http.Outcome.Reply(json_response(200, list_kind("outbox")))
+            6 => http.Outcome.Reply(json_response(200, list_pending("outbox", "outbox_ack")))
             7 => http.Outcome.Reply(json_response(200, list_kind("delivery")))
             8 => {
                 let cur = body_cursor(req) ?? return http.Outcome.Reply(json_response(400, err_json("body must be a JSON object")))
@@ -380,6 +548,15 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
                     return http.Outcome.Reply(json_response(500, err_json("storage write failed")))
                 }
                 http.Outcome.Reply(json_response(200, device_status()))
+            }
+            9 => {
+                let (status, out) = ack(req, "outbox_ack", "outbox")
+                http.Outcome.Reply(json_response(status, out))
+            }
+            10 => http.Outcome.Reply(json_response(200, list_pending("delivery", "delivery_ack")))
+            11 => {
+                let (status, out) = ack(req, "delivery_ack", "delivery")
+                http.Outcome.Reply(json_response(status, out))
             }
             _ => http.Outcome.Reply(http.Response.text(404, "not found\n"))
         }

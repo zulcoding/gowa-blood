@@ -2,10 +2,10 @@
 
 Our own GOWA shell in the Blood language, hybrid spike: Blood owns the
 REST API, auth, webhook config/signing, dedupe and storage; a sidecar
-(Go whatsmeow, decided in [AUDIT.md](AUDIT.md)) owns only the
-WhatsApp protocol. Slice 0/1 skeleton (fake sidecar in `smoke.py`) +
-slice 2 real sidecar in `sidecar/` (QR pairing + status, no
-send/receive yet).
+(Go whatsmeow, decided in [AUDIT.md](AUDIT.md)) owns the WhatsApp
+protocol and outbound HTTP delivery (Blood TLS unaudited). Slice 0/1
+skeleton (fake sidecar in `smoke.py`), slice 2 real sidecar (QR
+pairing + status), slice 3 send/receive + webhook delivery (below).
 
 Spike only: Blood 0.0.24 pre-alpha, TLS/crypto unaudited, dummy
 token/secret, loopback only. Sacrificial/test number only in later
@@ -19,30 +19,64 @@ live GOWA v9.12.0 + wac untouched. Cutover/deploy/publish = Rizky.
 - `POST /send/text {jid, text}` → `202 {id, queued}` (outbox)
 - `GET /webhook/config`, `POST /webhook/config {url, events_csv}`
   (empty `events_csv` = all events)
-- `GET /webhook/deliveries` — signed delivery intents
+- `GET /webhook/deliveries` — all signed delivery records
   (`signature: sha256=<hmac-sha256 hex>` over exact payload bytes,
-  secret `GOWA_BLOOD_WEBHOOK_SECRET`); real HTTP delivery + retry is
-  slice 3
+  secret `GOWA_BLOOD_WEBHOOK_SECRET`)
 
 Sidecar contract (fake in smoke; real Go whatsmeow in `sidecar/`):
 
 - `POST /sidecar/status {connected, logged_in, jid, sidecar, qr_pending}`
 - `POST /sidecar/event {event_id, event, jid, payload}` — deduped by
   `event_id`, filtered by webhook config, delivery intent recorded
-  (real sidecar emits these in slice 3)
-- `GET /sidecar/outbox` — queued sends (slice 3)
+  with exact payload bytes + signature + url
+- `GET /sidecar/outbox` — pending queued sends (no ack record yet)
+- `POST /sidecar/outbox/ack {id, ok, error?}` — send result
+- `GET /sidecar/deliveries` — pending deliveries for the worker
+- `POST /sidecar/deliveries/ack {id, ok, attempts?, error?}`
 
-## Sidecar (slice 2)
+Ack contract: unknown id → 404, missing/non-bool `ok` → 400,
+duplicate ack → 200 `deduped` (idempotent). Acked items leave the
+pending lists and stay acked across restart (JSONL ack records).
+
+## Sidecar (slice 2 + 3)
 
 Go whatsmeow daemon, loopback only (`SIDECAR_LISTEN`, default
 `127.0.0.1:18121`), isolated SQLite session store (`SIDECAR_DB`,
 default `sidecar-session.db`, mattn cgo driver — modernc pure-Go
 compile OOM-killed the build VM).
 Reports status to the Blood shell on every connection event + 15s
-heartbeat; whatsmeow auto-reconnect handles drops. QR pairing when no
+heartbeat; a supervisor owns reconnect (fresh client per attempt).
+QR pairing when no
 stored session: `GET /qr` / `GET /qr.png` (Bearer token) and PNG file
 `SIDECAR_QR_PNG` — **scan with a sacrificial/test number only, never
-Kira**. No message send/receive yet, no call features.
+Kira**. No call features.
+
+Slice 3 workers (`sidecar/workers.go`, poll every 2s):
+
+- **Webhook delivery**: POSTs the exact recorded payload bytes to the
+  configured URL with `X-Hub-Signature-256: sha256=…`,
+  `X-Gowa-Delivery-Id`, JSON content type; max 5 attempts, exponential
+  backoff (1s→30s cap), 10s/attempt timeout, redirects never followed
+  (3xx = failure), response body capped/discarded. Final failure acks
+  `ok=false` (dead-letter, no infinite retry). SSRF guard: http/https
+  only, no URL credentials, metadata hostnames and link-local/metadata
+  IPs blocked at validation and at dial time (resolved IPs checked);
+  loopback/private receivers are allowed because the URL is
+  operator-configured in this spike — do not expose webhook config to
+  untrusted input.
+- **Outbox send**: only while the current-generation client is
+  connected + logged in; JID validated (`s.whatsapp.net`/`g.us`/`lid`),
+  invalid JID / empty text ack `ok=false` final, transient disconnect
+  leaves the item pending.
+- **Receive**: incoming `events.Message` → `POST /sidecar/event`
+  (`event_id=wa:<chat>:<sender>:<id>`, text/caption only, no media
+  download); own messages, status/broadcast and history-sync replays
+  ignored.
+
+Semantics are **at-least-once**: a crash or ack failure after a
+successful POST/send redelivers/resends next poll — receivers dedupe
+on `X-Gowa-Delivery-Id` / `event_id`. Payloads, message text, tokens
+and secrets are never logged.
 
 ```sh
 cd sidecar && go build -o gowa-blood-sidecar . && ./gowa-blood-sidecar
@@ -66,11 +100,16 @@ python3 smoke.py http://127.0.0.1:18120 dummy-token
 `smoke.py` plays API client + fake sidecar and verifies the recorded
 HMAC signature against Python `hmac`.
 
-Verified 2026-12-27 locally (x86_64, Blood 0.0.24 release tarball,
-SHA256 checked): `blood check` ok, release binary 1,100,968 B,
-RSS ~2.7 MiB idle, smoke **17/17 pass** (healthz, 401, status before/
-after fake sidecar, webhook config + bad-url reject, event accept/
-dedupe/filter/400, HMAC verifies, send queue + outbox poll), restart
-persistence from JSONL confirmed. CI downloads the same pinned,
-checksummed tarball and really compiles + smokes (the upstream
-installer tracks HEAD; the release artifact does not).
+Verified 2026-12-27 locally (slice 0–2, x86_64, Blood 0.0.24 release
+tarball, SHA256 checked): `blood check` ok, release binary
+1,100,968 B, RSS ~2.7 MiB idle, smoke **17/17 pass**, restart
+persistence from JSONL confirmed. Slice 3 extends smoke with the
+pending/ack contract and adds Go worker tests (delivery
+signature/exact bytes, retry, dead-letter, SSRF block, redirect
+refusal, outbox invalid-JID/disconnected/transient, message emit);
+slice 3 is verified by CI at the PR head only (blood check/build +
+smoke + `go vet`/`go test`/`go build`), not by a live WhatsApp
+session — pairing/send/receive on a sacrificial number is still
+unproven. CI downloads the same pinned, checksummed tarball and
+really compiles + smokes (the upstream installer tracks HEAD; the
+release artifact does not).
