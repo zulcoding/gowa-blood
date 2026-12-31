@@ -37,6 +37,7 @@ jobs:
           python3 -m py_compile smoke.py
           store_dir=$(mktemp -d)
           pid=
+          port=18119
           stop_shell() {
             if [ -n "$pid" ]; then
               kill "$pid" 2>/dev/null || true
@@ -46,11 +47,14 @@ jobs:
           }
           trap 'stop_shell; rm -rf -- "$store_dir"' EXIT
           start_shell() {
-            GOWA_BLOOD_DATA="$1" ./gowa-blood &
+            # Use a fresh listener port for each process; restart reuses the store, not the socket.
+            port=$((port + 1))
+            base_url="http://127.0.0.1:$port"
+            GOWA_BLOOD_PORT="$port" GOWA_BLOOD_DATA="$1" ./gowa-blood &
             pid=$!
             for i in {1..50}; do
               kill -0 "$pid"
-              if curl --fail --silent --max-time 1 http://127.0.0.1:18120/healthz >/dev/null; then
+              if curl --fail --silent --max-time 1 "$base_url/healthz" >/dev/null; then
                 return 0
               fi
               sleep 0.1
@@ -59,17 +63,17 @@ jobs:
             return 1
           }
           start_shell "$store_dir/fresh.jsonl"
-          python3 smoke.py --store "$store_dir/fresh.jsonl"
+          python3 smoke.py "$base_url" --store "$store_dir/fresh.jsonl"
           stop_shell
 
           for field in url events_csv; do
             store="$store_dir/legacy-$field.jsonl"
             python3 smoke.py --store "$store" --legacy "$field" --seed
             start_shell "$store"
-            python3 smoke.py --store "$store" --legacy "$field"
+            python3 smoke.py "$base_url" --store "$store" --legacy "$field"
             stop_shell
             start_shell "$store"
-            python3 smoke.py --store "$store" --legacy "$field" --retry
+            python3 smoke.py "$base_url" --store "$store" --legacy "$field" --retry
             stop_shell
           done
       - uses: actions/setup-go@v5
