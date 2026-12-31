@@ -201,6 +201,18 @@ fn list_kind(kind: str) -> str needs { std.sys.Fs, std.sys.Env } {
     out
 }
 
+priv const WEBHOOK_URL_MAX_BYTES: u64 = 2048
+priv const WEBHOOK_EVENTS_MAX_BYTES: u64 = 1024
+priv const LEGACY_CONFIG_OVERSIZED: str = "legacy_webhook_config_oversized"
+priv const LEGACY_URL_OVERSIZED: str = "legacy_webhook_url_oversized"
+
+priv fn terminal_event_response(disposition: str, deduped: bool) -> (u16, str) {
+    let out = if deduped { "{\"deduped\":true,\"delivery\":" } else { "{\"accepted\":true,\"delivery\":" }
+    out.push(std.json.encode(disposition))
+    out.push("}")
+    (if deduped { 200 } else { 202 }, out)
+}
+
 // POST /sidecar/event: dedupe by event_id, event filter, record a signed
 // delivery intent (exact payload bytes + signature + url); the Go
 // sidecar performs HTTP delivery + retry (slice 3, workers.go).
@@ -231,15 +243,22 @@ fn sidecar_event(req: http.Request) -> (u16, str)
     // terminal even if config changes or retry payload differs.
     let seen_line = ""
     let seen_delivery = false
+    let legacy_url_blocked = false
     for line in lines_of(read_all()) {
         let k = kind_of(line.clone())
-        if k == "event" || k == "delivery" {
-            let seen = try { std.json.Cursor.new(std.bytes.of_str(line.clone())).str_or("event_id", "")? } catch { _ => "" }
+        if k == "event" || k == "delivery" || k == "event_disposition" {
+            let stored = std.json.Cursor.new(std.bytes.of_str(line.clone()))
+            let seen = try { stored.str_or("event_id", "")? } catch { _ => "" }
             if seen == event_id {
                 if k == "event" {
                     seen_line = line.clone()
-                } else {
+                } else if k == "delivery" {
                     seen_delivery = true
+                } else {
+                    let reason = try { stored.str_or("disposition", "")? } catch { _ => "" }
+                    if reason == LEGACY_URL_OVERSIZED {
+                        legacy_url_blocked = true
+                    }
                 }
             }
         }
@@ -251,10 +270,31 @@ fn sidecar_event(req: http.Request) -> (u16, str)
         let sc = std.json.Cursor.new(std.bytes.of_str(seen_line.clone()))
         let disposition = try { sc.str_or("disposition", "")? } catch { _ => "" }
         if disposition != "pending_delivery" {
+            // Preserve the terminal reason if the worker lost the first
+            // response. Older event records may have no disposition.
+            if disposition.len() > 0 {
+                return terminal_event_response(disposition, true)
+            }
             return (200, "{\"deduped\":true}")
         }
-        let orig_event = try { sc.str_or("event", event.clone())? } catch { _ => event.clone() }
+        if legacy_url_blocked {
+            return terminal_event_response(LEGACY_URL_OVERSIZED, true)
+        }
         let orig_url = try { sc.str_or("webhook_url", "")? } catch { _ => "" }
+        if orig_url.len() > WEBHOOK_URL_MAX_BYTES {
+            // Leave the original event intact; persist a terminal override
+            // keyed by the same ID without copying the unbounded snapshot.
+            let terminal = "{\"kind\":\"event_disposition\",\"event_id\":"
+            terminal.push(std.json.encode(event_id))
+            terminal.push(",\"disposition\":")
+            terminal.push(std.json.encode(LEGACY_URL_OVERSIZED))
+            terminal.push("}")
+            if !append_line(terminal) {
+                return (500, err_json("storage write failed"))
+            }
+            return terminal_event_response(LEGACY_URL_OVERSIZED, true)
+        }
+        let orig_event = try { sc.str_or("event", event.clone())? } catch { _ => event.clone() }
         let orig_payload = "{}"
         if field_cursor(sc, "payload") is .Some(p) {
             orig_payload = try { std.text.from_utf8_slice(p.raw()?)? } catch { _ => "{}" }
@@ -272,7 +312,11 @@ fn sidecar_event(req: http.Request) -> (u16, str)
         cfg_events = try { cfg.str_or("events_csv", "")? } catch { _ => "" }
     }
     let disposition = "pending_delivery"
-    if cfg_url.len() == 0 {
+    if cfg_url.len() > WEBHOOK_URL_MAX_BYTES || cfg_events.len() > WEBHOOK_EVENTS_MAX_BYTES {
+        // Do not copy or use any part of an oversized legacy config.
+        disposition = LEGACY_CONFIG_OVERSIZED
+        cfg_url = ""
+    } else if cfg_url.len() == 0 {
         disposition = "no_webhook_configured"
     } else if cfg_events.len() > 0 {
         let allowed = false
@@ -302,10 +346,7 @@ fn sidecar_event(req: http.Request) -> (u16, str)
         return (500, err_json("storage write failed"))
     }
     if disposition != "pending_delivery" {
-        let out = "{\"accepted\":true,\"delivery\":"
-        out.push(std.json.encode(disposition))
-        out.push("}")
-        return (202, out)
+        return terminal_event_response(disposition, false)
     }
     create_delivery(event_id, event, payload, cfg_url, false)
 }
@@ -426,6 +467,13 @@ fn ack(req: http.Request, ack_kind: str, target_kind: str) -> (u16, str) needs {
             return (200, "{\"acked\":true,\"deduped\":true}")
         }
     }
+    // Oversized error text is replaced, never a 400: rejecting an ack
+    // would redeliver/resend forever (poison ack). Real sidecar already
+    // truncates to 300 chars (workers.go maxAckErrorLen).
+    let err_text = req_str(cur, "error") ?? ""
+    if err_text.len() > 512 {
+        err_text = "error truncated (too long)"
+    }
     let rec = "{\"kind\":"
     rec.push(std.json.encode(ack_kind))
     rec.push(",\"id\":")
@@ -435,7 +483,7 @@ fn ack(req: http.Request, ack_kind: str, target_kind: str) -> (u16, str) needs {
     rec.push(",\"attempts\":")
     rec.push(std.text.show(attempts))
     rec.push(",\"error\":")
-    rec.push(std.json.encode(req_str(cur, "error") ?? ""))
+    rec.push(std.json.encode(err_text))
     rec.push("}")
     if !append_line(rec) {
         return (500, err_json("storage write failed"))
@@ -487,6 +535,9 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
                 if jid.len() == 0 || text.len() == 0 {
                     return http.Outcome.Reply(json_response(400, err_json("jid and text must be non-empty")))
                 }
+                if jid.len() > 256 {
+                    return http.Outcome.Reply(json_response(400, err_json("jid too long (max 256 bytes)")))
+                }
                 if text.len() > 16384 {
                     return http.Outcome.Reply(json_response(400, err_json("text too long (max 16384 bytes)")))
                 }
@@ -511,6 +562,9 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
                 let cur = body_cursor(req) ?? return http.Outcome.Reply(json_response(400, err_json("body must be a JSON object")))
                 let url = req_str(cur, "url") ?? return http.Outcome.Reply(json_response(400, err_json("url (string) required")))
                 let events = req_str(cur, "events_csv") ?? ""
+                if url.len() > WEBHOOK_URL_MAX_BYTES || events.len() > WEBHOOK_EVENTS_MAX_BYTES {
+                    return http.Outcome.Reply(json_response(400, err_json("url/events_csv too long (max 2048/1024 bytes)")))
+                }
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
                     return http.Outcome.Reply(json_response(400, err_json("url must start with http:// or https://")))
                 }
@@ -533,6 +587,10 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
             8 => {
                 let cur = body_cursor(req) ?? return http.Outcome.Reply(json_response(400, err_json("body must be a JSON object")))
                 let jid = req_str(cur, "jid") ?? ""
+                let sidecar_name = req_str(cur, "sidecar") ?? "fake"
+                if jid.len() > 256 || sidecar_name.len() > 64 {
+                    return http.Outcome.Reply(json_response(400, err_json("jid/sidecar too long (max 256/64 bytes)")))
+                }
                 let rec = "{\"kind\":\"status\",\"connected\":"
                 rec.push(if opt_bool(cur, "connected") { "true" } else { "false" })
                 rec.push(",\"logged_in\":")
@@ -540,7 +598,7 @@ layer Exchange.Gw: http.Exchange needs { std.sys.Fs, std.sys.Env } {
                 rec.push(",\"jid\":")
                 rec.push(std.json.encode(jid))
                 rec.push(",\"sidecar\":")
-                rec.push(std.json.encode(req_str(cur, "sidecar") ?? "fake"))
+                rec.push(std.json.encode(sidecar_name))
                 rec.push(",\"qr_pending\":")
                 rec.push(if opt_bool(cur, "qr_pending") { "true" } else { "false" })
                 rec.push("}")

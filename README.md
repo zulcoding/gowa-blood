@@ -38,6 +38,49 @@ Ack contract: unknown id → 404, missing/non-bool `ok` → 400,
 duplicate ack → 200 `deduped` (idempotent). Acked items leave the
 pending lists and stay acked across restart (JSONL ack records).
 
+Input bounds (slice 4): new records cap stored strings — send/status
+`jid` ≤256 B, `text` ≤16384 B, webhook `url` ≤2048 B, `events_csv`
+≤1024 B, status `sidecar` ≤64 B, event `event_id` ≤512 B / `event`
+≤128 B / `payload` ≤65536 B; oversized → 400 and stored state is not
+clobbered. Ack `error` >512 B is stored as `error truncated (too long)`
+instead of rejected, avoiding a poison ack retry loop (the real sidecar
+already caps its errors at 300 B).
+
+Pre-slice-4 JSONL is not rewritten. If the latest persisted webhook
+config exceeds either cap, `/sidecar/event` records the new event with
+an empty webhook snapshot and terminal disposition
+`legacy_webhook_config_oversized`; it returns `202` with `accepted: true`
+and the reason in `delivery`. No delivery is created. To resume delivery
+of **new** events, replace the config with a bounded one via
+`POST /webhook/config`; `GET /webhook/config` still shows the stored config.
+
+If a previously recorded `pending_delivery` event has no delivery and
+its original URL exceeds 2048 B, retry appends a terminal
+`event_disposition` (`legacy_webhook_url_oversized`) keyed by the original
+`event_id`, without rewriting or truncating the URL or creating a delivery.
+It returns `200` with `deduped: true` and that reason in `delivery`.
+Terminal reasons (including `filtered` and `no_webhook_configured`) are
+returned on later retries, even after config replacement or restart.
+Already-recorded deliveries are not changed.
+
+The Go sidecar records terminal non-delivery outcomes under
+`${SIDECAR_SPOOL}.blocked/` (default `sidecar-spool.jsonl.blocked/`),
+one private JSON file per event ID. Each file contains only the exact
+`event_id` and a bounded `reason`; unknown reasons are recorded as
+`unknown_terminal_disposition` rather than copying shell text. The
+worker logs the reason and record path, not the ID, URL or payload.
+It fsyncs the record and directories before removing the spool item.
+If recording fails, the item stays spooled and the worker logs the
+failure. A recorded identity is not POSTed again, even after restart.
+
+To recover, inspect the private blocked file and correlate `event_id`
+with the Blood JSONL. Replace an oversized/missing config or correct the
+filter to restore delivery for **new** events. Blocked events are not
+requeued automatically; if a missed event must be delivered, reconcile
+it manually with the receiver. Keep blocked files for dedupe and audit;
+deleting one is not a replay mechanism. Treat these files as sensitive:
+event IDs can contain WhatsApp identifiers.
+
 ## Sidecar (slice 2 + 3)
 
 Go whatsmeow daemon, loopback only (`SIDECAR_LISTEN`, default
@@ -93,12 +136,19 @@ Port `GOWA_BLOOD_PORT` (default 18120).
 blood pkg lock
 blood check
 blood build --release --opt 3 -o gowa-blood
-GOWA_BLOOD_DATA=/tmp/gowa-blood.jsonl ./gowa-blood &
-python3 smoke.py http://127.0.0.1:18120 dummy-token
+store_dir=$(mktemp -d)
+GOWA_BLOOD_DATA="$store_dir/fresh.jsonl" ./gowa-blood &
+pid=$!
+# Wait for /healthz before running smoke.
+python3 smoke.py --store "$store_dir/fresh.jsonl"
+kill "$pid"
 ```
 
 `smoke.py` plays API client + fake sidecar and verifies the recorded
-HMAC signature against Python `hmac`.
+HMAC signature against Python `hmac`. CI also checks the persisted ack
+placeholder and absence of the original error, and runs separate seeded
+legacy config cases (oversized URL or filter), including terminal dedupe
+across restart and a bounded snapshot repair control.
 
 Verified 2026-12-27 locally (slice 0–2, x86_64, Blood 0.0.24 release
 tarball, SHA256 checked): `blood check` ok, release binary

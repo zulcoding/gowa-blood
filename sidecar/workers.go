@@ -79,7 +79,7 @@ func ackError(err error) string {
 // bloodDo performs one Bearer-authenticated loopback call to the
 // Blood shell. Response bodies are capped; errors never carry the
 // request payload.
-func (sc *sidecar) bloodDo(ctx context.Context, method, path string, body []byte) ([]byte, error) {
+func (sc *sidecar) bloodDo(ctx context.Context, method, path string, body []byte, maxBytes int64) ([]byte, error) {
 	// Bound every shell call even if the caller ctx has no deadline
 	// and the configured client has no Timeout: a hung shell must
 	// not stall a worker phase forever (Neon P2 starvation).
@@ -109,21 +109,21 @@ func (sc *sidecar) bloodDo(ctx context.Context, method, path string, body []byte
 		return nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBloodBody+1))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > maxBloodBody {
-		return nil, fmt.Errorf("blood shell %s %s: response exceeds %d bytes (server pagination broken)", method, path, maxBloodBody)
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("blood shell %s %s: response exceeds %d bytes", method, path, maxBytes)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, fmt.Errorf("blood shell %s %s: %s", method, path, resp.Status)
+		return nil, fmt.Errorf("blood shell %s %s: HTTP %d", method, path, resp.StatusCode)
 	}
 	return data, nil
 }
 
 func (sc *sidecar) bloodGet(ctx context.Context, path string, out interface{}) error {
-	data, err := sc.bloodDo(ctx, http.MethodGet, path, nil)
+	data, err := sc.bloodDo(ctx, http.MethodGet, path, nil, maxBloodBody)
 	if err != nil {
 		return err
 	}
@@ -135,7 +135,7 @@ func (sc *sidecar) bloodPost(ctx context.Context, path string, v interface{}) er
 	if err != nil {
 		return err
 	}
-	_, err = sc.bloodDo(ctx, http.MethodPost, path, body)
+	_, err = sc.bloodDo(ctx, http.MethodPost, path, body, maxBloodBody)
 	return err
 }
 
@@ -504,8 +504,9 @@ func convertMessage(v *events.Message) (sidecarEvent, bool) {
 
 // ---- durable inbound spool ----
 // Events are appended (0600, fsync) before any POST attempt and
-// removed only after Blood accepts them. Retries reuse the stable
-// event_id; Blood dedupes and repairs missing delivery intents.
+// removed after a delivery acknowledgement or a durable blocked record.
+// Retries reuse the stable event_id; Blood dedupes and repairs missing
+// delivery intents.
 
 var spoolMu sync.Mutex
 
@@ -625,16 +626,12 @@ func (sc *sidecar) spoolRemove(eventID string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(sc.spoolFile()))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return syncDirectory(filepath.Dir(sc.spoolFile()))
 }
 
-// processSpool POSTs spooled events in order; stops at first
-// failure (shell down) and leaves the rest for the next poll.
+// processSpool POSTs spooled events in order. A terminal response drains
+// only after its blocked record is durable. On failure it leaves the
+// remaining spool for the next poll.
 func (sc *sidecar) processSpool(ctx context.Context) {
 	if !spoolProcessMu.TryLock() {
 		return
@@ -649,14 +646,38 @@ func (sc *sidecar) processSpool(ctx context.Context) {
 		if i >= maxPollItems {
 			break // bounded per poll; rest next poll
 		}
-		emitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := sc.bloodPost(emitCtx, "/sidecar/event", evt)
-		cancel()
-		if err != nil {
-			if ctx.Err() == nil {
-				log.Printf("emit spooled event (will retry): %v", err)
-			}
+		if ctx.Err() != nil {
 			return
+		}
+		reason, err := sc.readBlockedEvent(evt.EventID)
+		if err != nil {
+			log.Printf("read blocked event (spool retained): %v", err)
+			return
+		}
+		if reason == "" {
+			emitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			reason, err = sc.postSpooledEvent(emitCtx, evt)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Printf("emit spooled event (will retry): %v", err)
+				}
+				return
+			}
+			if reason != "" {
+				if err := sc.recordBlockedEvent(evt.EventID, reason); err != nil {
+					log.Printf("persist blocked event (%s; spool retained): %v", reason, err)
+					return
+				}
+			}
+		}
+		if reason != "" {
+			// Also covers a restart after rename but before the directory sync.
+			if err := sc.syncBlockedEvents(); err != nil {
+				log.Printf("sync blocked event (%s; spool retained): %v", reason, err)
+				return
+			}
+			log.Printf("inbound webhook blocked (%s); record: %s", reason, sc.blockedEventPath(evt.EventID))
 		}
 		if err := sc.spoolRemove(evt.EventID); err != nil {
 			log.Printf("spool remove: %v", err)

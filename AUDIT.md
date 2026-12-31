@@ -128,3 +128,45 @@ check/build + extended smoke + go vet/test/build with httptest fake
 shell/receiver); live pairing/send/receive on a sacrificial number
 remains unproven. Gates unchanged: never Kira, wacall OFF, live
 GOWA/wac untouched, cutover/deploy/publish = Rizky.
+
+## Slice 4 addendum (2026-12-28)
+
+Input-bounds hardening in the Blood shell: caps on every previously
+unbounded stored string (send/status jid, webhook url/events_csv,
+status sidecar name), oversized → 400 without clobbering stored
+config/status; ack error >512 B stored as a placeholder rather than
+rejected (poison-ack avoidance; sidecar truncates to 300 already).
+Smoke covers each cap, unclobbered state, and the persisted placeholder
+with no original 600-byte error in JSONL (GOWA-S4-02).
+
+Legacy JSONL policy (F-LEGACY-BOUNDS): no in-place rewrite and no URL
+truncation. A latest config with `url` >2048 B or `events_csv` >1024 B
+produces a terminal event (`legacy_webhook_config_oversized`, empty URL
+snapshot, explicit 202 response); neither branch creates a delivery.
+Repair of a delivery-less pending event with an oversized original URL
+appends an `event_disposition` (`legacy_webhook_url_oversized`), reports
+explicit 200 dedupe, and preserves the original record and identity.
+Terminal retries remain deduped after restart/replacement; a bounded
+original snapshot still repairs. Already-recorded deliveries are not
+rewritten or quarantined. CI seeds each legacy config case independently
+and checks responses, persisted dispositions, preserved record bytes,
+and that only the bounded control/fresh deliveries are appended.
+
+Worker visibility (F-LEGACY-OBSERVABILITY): the sidecar reads a bounded
+1 KiB event acknowledgment, distinguishing a pending delivery intent or
+ordinary dedupe from terminal non-delivery. Terminal outcomes are logged
+and recorded by exact `event_id` in private files beside the spool
+(0600 files in a 0700 directory, file sync before atomic rename, then
+sync of the blocked directory and its parent before removing the spool
+item). The files hold no URL, payload, separate JID or raw shell error;
+unknown reasons use a fixed code. Failed writes leave the item spooled;
+a persisted block drains locally without re-POST, even after restart.
+Operators inspect `${SIDECAR_SPOOL}.blocked/`, correct config/filter for
+new events, and manually reconcile past misses. No automatic replay.
+Fake-shell Go tests cover both legacy reasons, other terminal outcomes,
+normal delivery/dedupe, malformed and oversized replies, and failure to
+persist a blocked record. Blood smoke checks terminal reasons on replay.
+
+No live change; gates unchanged (never Kira, wacall OFF,
+live GOWA/wac untouched, deploy/publish = Rizky). bsqlite probe and
+slice-4 shadow on a sacrificial number remain later, separate slices.
