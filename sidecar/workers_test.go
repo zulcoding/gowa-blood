@@ -63,7 +63,7 @@ func newFakeShell(t *testing.T) (*fakeShell, *httptest.Server) {
 		fs.mu.Lock()
 		fs.events = append(fs.events, evt)
 		fs.mu.Unlock()
-		writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+		writeJSON(w, http.StatusAccepted, map[string]interface{}{"accepted": true, "delivery_id": 1})
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
@@ -420,7 +420,7 @@ func TestProcessSpoolConcurrentNoDuplicate(t *testing.T) {
 		mu.Lock()
 		seen[evt.EventID]++
 		mu.Unlock()
-		writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+		writeJSON(w, http.StatusAccepted, map[string]interface{}{"accepted": true, "delivery_id": 1})
 	}))
 	defer shell.Close()
 	sc := testSidecar(shell.URL)

@@ -153,6 +153,12 @@ check("401 wrong token", s == 401, f"{s} {b}")
 s, b = call("GET", "/device/status")
 check("status before sidecar", s == 200 and b["connected"] is False, f"{s} {b}")
 
+# No-webhook disposition is observable even when the initial reply is lost.
+no_webhook_event = {"event_id": "evt-no-config", "event": "message"}
+s, b = call("POST", "/sidecar/event", no_webhook_event)
+check("no webhook reports terminal acceptance",
+      (s, b) == (202, {"accepted": True, "delivery": "no_webhook_configured"}), f"{s} {b}")
+
 # Fake sidecar reports pairing/connection (sacrificial number stand-in).
 s, b = call("POST", "/sidecar/status",
             {"connected": True, "logged_in": True, "jid": "6280000000000@s.whatsapp.net",
@@ -167,6 +173,9 @@ check("status after sidecar", b["jid"].startswith("628000")
 s, b = call("POST", "/webhook/config",
             {"url": "http://127.0.0.1:3003/api/webhook/gowa", "events_csv": "message"})
 check("webhook config set", s == 200 and b["events_csv"] == "message", f"{s} {b}")
+s, b = call("POST", "/sidecar/event", no_webhook_event)
+check("no webhook terminal reason survives config replacement",
+      (s, b) == (200, {"deduped": True, "delivery": "no_webhook_configured"}), f"{s} {b}")
 
 s, b = call("POST", "/webhook/config", {"url": "ftp://nope"})
 check("webhook config rejects bad url", s == 400, f"{s} {b}")
@@ -306,7 +315,8 @@ s, b = call("POST", "/webhook/config",
 s, b = call("POST", "/sidecar/event",
             {"event_id": "evt-filtered", "event": "receipt", "jid": "628111@s.whatsapp.net",
              "payload": {"x": 2}})
-check("filtered retransmit deduped no repair", s == 200 and b.get("deduped") is True, f"{s} {b}")
+check("filtered retransmit deduped with terminal reason",
+      (s, b) == (200, {"deduped": True, "delivery": "filtered"}), f"{s} {b}")
 s, b = call("GET", "/sidecar/deliveries")
 check("no delivery from filtered retransmit", s == 200 and b == [], f"{s} {b}")
 s, b = call("POST", "/sidecar/event",

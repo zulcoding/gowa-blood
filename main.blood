@@ -269,10 +269,12 @@ fn sidecar_event(req: http.Request) -> (u16, str)
         }
         let sc = std.json.Cursor.new(std.bytes.of_str(seen_line.clone()))
         let disposition = try { sc.str_or("disposition", "")? } catch { _ => "" }
-        if disposition == LEGACY_CONFIG_OVERSIZED {
-            return terminal_event_response(LEGACY_CONFIG_OVERSIZED, true)
-        }
         if disposition != "pending_delivery" {
+            // Preserve the terminal reason if the worker lost the first
+            // response. Older event records may have no disposition.
+            if disposition.len() > 0 {
+                return terminal_event_response(disposition, true)
+            }
             return (200, "{\"deduped\":true}")
         }
         if legacy_url_blocked {

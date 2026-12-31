@@ -59,8 +59,27 @@ its original URL exceeds 2048 B, retry appends a terminal
 `event_disposition` (`legacy_webhook_url_oversized`) keyed by the original
 `event_id`, without rewriting or truncating the URL or creating a delivery.
 It returns `200` with `deduped: true` and that reason in `delivery`.
-Both terminal reasons are returned on later retries, even after config
-replacement or restart. Already-recorded deliveries are not changed.
+Terminal reasons (including `filtered` and `no_webhook_configured`) are
+returned on later retries, even after config replacement or restart.
+Already-recorded deliveries are not changed.
+
+The Go sidecar records terminal non-delivery outcomes under
+`${SIDECAR_SPOOL}.blocked/` (default `sidecar-spool.jsonl.blocked/`),
+one private JSON file per event ID. Each file contains only the exact
+`event_id` and a bounded `reason`; unknown reasons are recorded as
+`unknown_terminal_disposition` rather than copying shell text. The
+worker logs the reason and record path, not the ID, URL or payload.
+It fsyncs the record and directories before removing the spool item.
+If recording fails, the item stays spooled and the worker logs the
+failure. A recorded identity is not POSTed again, even after restart.
+
+To recover, inspect the private blocked file and correlate `event_id`
+with the Blood JSONL. Replace an oversized/missing config or correct the
+filter to restore delivery for **new** events. Blocked events are not
+requeued automatically; if a missed event must be delivered, reconcile
+it manually with the receiver. Keep blocked files for dedupe and audit;
+deleting one is not a replay mechanism. Treat these files as sensitive:
+event IDs can contain WhatsApp identifiers.
 
 ## Sidecar (slice 2 + 3)
 

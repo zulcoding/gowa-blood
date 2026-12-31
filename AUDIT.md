@@ -152,6 +152,21 @@ rewritten or quarantined. CI seeds each legacy config case independently
 and checks responses, persisted dispositions, preserved record bytes,
 and that only the bounded control/fresh deliveries are appended.
 
+Worker visibility (F-LEGACY-OBSERVABILITY): the sidecar reads a bounded
+1 KiB event acknowledgment, distinguishing a pending delivery intent or
+ordinary dedupe from terminal non-delivery. Terminal outcomes are logged
+and recorded by exact `event_id` in private files beside the spool
+(0600 files in a 0700 directory, file sync before atomic rename, then
+sync of the blocked directory and its parent before removing the spool
+item). The files hold no URL, payload, separate JID or raw shell error;
+unknown reasons use a fixed code. Failed writes leave the item spooled;
+a persisted block drains locally without re-POST, even after restart.
+Operators inspect `${SIDECAR_SPOOL}.blocked/`, correct config/filter for
+new events, and manually reconcile past misses. No automatic replay.
+Fake-shell Go tests cover both legacy reasons, other terminal outcomes,
+normal delivery/dedupe, malformed and oversized replies, and failure to
+persist a blocked record. Blood smoke checks terminal reasons on replay.
+
 No live change; gates unchanged (never Kira, wacall OFF,
 live GOWA/wac untouched, deploy/publish = Rizky). bsqlite probe and
 slice-4 shadow on a sacrificial number remain later, separate slices.
