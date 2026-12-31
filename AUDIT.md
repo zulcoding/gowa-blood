@@ -170,3 +170,64 @@ persist a blocked record. Blood smoke checks terminal reasons on replay.
 No live change; gates unchanged (never Kira, wacall OFF,
 live GOWA/wac untouched, deploy/publish = Rizky). bsqlite probe and
 slice-4 shadow on a sacrificial number remain later, separate slices.
+
+## Slice 5 addendum — private, synced JSONL appends and replay
+
+Blood v0.0.24 opens the JSONL store in append mode with creation mode
+`0600` (subject to umask) and checks the open descriptor's raw `st_mode`
+before writing. Only regular files with mode exactly `0600` are accepted;
+other modes are rejected without writing JSONL bytes or chmodding them.
+If umask removes an owner bit, the first append can leave an empty file
+with a narrower mode. Future requests reject it until the operator
+verifies the path and restores `0600` (and corrects umask for new files).
+Appends, replays, and worker polls of an existing store share the same
+barrier: `Fs.sync(fd, std.os.SyncMode.Stable)` (`fsync` on Linux) and a
+checked close on the file, then the same sync and checked close on its
+parent directory. Unlike Blood 0.0.24's `Fs.sync_dir_os`, the barrier
+does not suppress `EINVAL`/`ENOTSUP` from an unsupported parent flush.
+A write or sync failure returns HTTP `500` but can leave complete or
+partial bytes. The replay sync addresses complete records; it does not
+roll back a write or repair a torn JSONL row.
+
+A1: previously readable does not mean durable. Ordinary event dedupe,
+terminal replay (including a persisted legacy disposition), and duplicate
+outbox/delivery acks sync the existing store before returning success
+when no new append occurs. The replay helper opens the store read-write
+without creating, truncating or following a final symlink; it rechecks
+the descriptor and requires file sync, close and parent sync to succeed.
+A missing store cannot back a replay success. Worker polls read the
+snapshot before syncing and return `500` on read, validation or sync
+failure instead of giving the sidecar work or hiding a read error as an
+empty queue. A genuinely absent store returns an empty queue.
+
+A2: a write-only `0200` store previously accepted appends after a read
+failure. A send could reuse an acked ID, and an inbound event could be
+marked terminal because its webhook config could not be read. Now all
+storage-backed routes reject bad mode or read errors with `500`; only
+an absent store is treated as empty. Event dedupe, config lookup and ID
+allocation use one request snapshot. Informational GETs validate and read
+without performing replay sync or authorizing external work. The storage
+checks assume an operator-controlled directory: they do not synchronize
+concurrent replacement of the store path or changes to its permissions.
+
+CI smoke uses a fresh store under umask `022`, a seeded `0644` file for
+append rejection, and legacy fixtures repaired explicitly with
+`chmod 600`. The fresh-store flow also temporarily sets `0644` for event
+replays, duplicate acks and pending polls, and the legacy flow checks the
+same guard for a persisted disposition override. With outbox and delivery
+ID 1 already acked and webhook config set, the fresh-store flow sets
+`0200` and checks that all storage-backed routes return `500` without a
+byte change. After restoring `0600`, the same send and event produce
+pending ID 2 records and the delivery uses the saved config. CI runs
+unprivileged; a local root run does not establish OS-level denial of
+reads from a write-only file.
+
+F-DURABLE-RETRY (#5): A test-only Linux `LD_PRELOAD` shim injects file
+and parent sync failures at `fsync`/`fdatasync`. Smoke checks that
+uncertain event and ACK appends return `storage write failed` with one
+record visible, and that fresh appends reject `EINVAL`/`ENOTSUP` from
+the parent flush. After a process restart, replay with a parent fault
+(event) or file fault (ACK) must return `storage sync failed`. Retrying
+the same ID once sync succeeds dedupes without appending. This does not
+simulate a crash or power loss; actual durability depends on the
+filesystem and device honoring the flush.

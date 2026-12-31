@@ -31,10 +31,12 @@ jobs:
           /tmp/blood/blood pkg lock
           /tmp/blood/blood check
           /tmp/blood/blood build --release --opt 3 -o gowa-blood
-      - name: Smoke (fake sidecar, fresh and legacy JSONL)
+      - name: Smoke (fake sidecar, store modes, legacy and durable retry JSONL)
         timeout-minutes: 5
         run: |
           python3 -m py_compile smoke.py
+          umask 022 # Do not let a private umask hide an overly broad creation mode.
+          shell_bin="$PWD/gowa-blood"
           store_dir=$(mktemp -d)
           pid=
           port=18119
@@ -50,7 +52,9 @@ jobs:
             # Use a fresh listener port for each process; restart reuses the store, not the socket.
             port=$((port + 1))
             base_url="http://127.0.0.1:$port"
-            GOWA_BLOOD_PORT="$port" GOWA_BLOOD_DATA="$1" ./gowa-blood &
+            local data="$1"
+            shift
+            (cd "$store_dir" && exec env GOWA_BLOOD_PORT="$port" GOWA_BLOOD_DATA="$data" "$@" "$shell_bin") &
             pid=$!
             for i in {1..50}; do
               kill -0 "$pid"
@@ -62,13 +66,21 @@ jobs:
             echo 'gowa-blood did not become ready' >&2
             return 1
           }
-          start_shell "$store_dir/fresh.jsonl"
+          start_shell fresh.jsonl # Exercise the bare-filename parent (.).
           python3 smoke.py "$base_url" --store "$store_dir/fresh.jsonl"
+          stop_shell
+
+          store="$store_dir/broad-mode.jsonl"
+          printf '%s\n' '{"kind":"outbox","id":1,"jid":"test@s.whatsapp.net","text":"seed"}' > "$store"
+          chmod 0644 -- "$store"
+          start_shell "$store"
+          python3 smoke.py "$base_url" --store "$store" --reject-broad-mode
           stop_shell
 
           for field in url events_csv; do
             store="$store_dir/legacy-$field.jsonl"
             python3 smoke.py --store "$store" --legacy "$field" --seed
+            chmod 0600 -- "$store" # Same manual permission repair as for existing stores.
             start_shell "$store"
             python3 smoke.py "$base_url" --store "$store" --legacy "$field"
             stop_shell
@@ -76,6 +88,18 @@ jobs:
             python3 smoke.py "$base_url" --store "$store" --legacy "$field" --retry
             stop_shell
           done
+
+          store="$store_dir/uncertain.jsonl"
+          count="$store_dir/sync.count"
+          shim="$store_dir/fail_sync.so"
+          cc -Wall -Wextra -Werror -shared -fPIC -o "$shim" tests/fail_sync.c -ldl
+          start_shell "$store" LD_PRELOAD="$shim" GOWA_TEST_SYNC_COUNT_FILE="$count"
+          python3 smoke.py "$base_url" --store "$store" --fail-sync "$count"
+          stop_shell
+          printf '1 dir\n' > "$count"
+          start_shell "$store" LD_PRELOAD="$shim" GOWA_TEST_SYNC_COUNT_FILE="$count"
+          python3 smoke.py "$base_url" --store "$store" --fail-sync "$count" --retry
+          stop_shell
       - uses: actions/setup-go@v5
         with:
           go-version-file: sidecar/go.mod

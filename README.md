@@ -35,8 +35,9 @@ Sidecar contract (fake in smoke; real Go whatsmeow in `sidecar/`):
 - `POST /sidecar/deliveries/ack {id, ok, attempts?, error?}`
 
 Ack contract: unknown id → 404, missing/non-bool `ok` → 400,
-duplicate ack → 200 `deduped` (idempotent). Acked items leave the
-pending lists and stay acked across restart (JSONL ack records).
+duplicate ack → 200 `deduped` (idempotent) after syncing the store.
+Acked items leave the pending lists and stay acked across restart
+(JSONL ack records).
 
 Input bounds (slice 4): new records cap stored strings — send/status
 `jid` ≤256 B, `text` ≤16384 B, webhook `url` ≤2048 B, `events_csv`
@@ -126,8 +127,31 @@ cd sidecar && go build -o gowa-blood-sidecar . && ./gowa-blood-sidecar
 ```
 
 Storage: append-only JSONL (`GOWA_BLOOD_DATA`, default
-`gowa-blood.jsonl`). bsqlite is viable per AUDIT.md and gets its own
-probe slice (clock-stopped + hash-key gotchas) before replacing JSONL.
+`gowa-blood.jsonl`). The store must be a regular file with mode exactly
+`0600` (owner read/write, no other permissions or special bits). A
+missing store is treated as empty; a non-private or unreadable store
+returns HTTP `500` on storage-backed routes, including informational
+GETs, rather than resetting IDs, ignoring config, or reporting an empty
+queue. An append requests creation mode `0600`, subject to umask. If
+umask removes either owner bit, the first append fails without writing
+JSONL bytes and may leave a narrower file that subsequent requests reject.
+The shell does not chmod files automatically. Stop the shell, verify the
+path is the intended regular file, run `chmod 600 -- "$store"`, then
+restart with a umask that preserves owner read/write (e.g. `022`). Keep
+the store in an operator-controlled directory; permission checks cannot
+undo earlier exposure.
+
+Appends, deduped event and ACK replies, and worker polls of an existing
+store require a successful sync and close of both the file and its
+parent directory. Unsupported parent flushes (`EINVAL` or `ENOTSUP`)
+fail closed too. A storage `500` after an event or ACK POST does not
+imply rollback: bytes may already be readable. Retry the same ID on the
+same endpoint; a deduped reply still requires a successful sync. Status,
+webhook config and delivery-history GETs validate and read the store but
+do not perform this sync.
+
+bsqlite is viable per AUDIT.md and gets its own probe slice
+(clock-stopped + hash-key gotchas) before replacing JSONL.
 Port `GOWA_BLOOD_PORT` (default 18120).
 
 ## Build + smoke (Blood 0.0.24 pinned)
@@ -146,9 +170,26 @@ kill "$pid"
 
 `smoke.py` plays API client + fake sidecar and verifies the recorded
 HMAC signature against Python `hmac`. CI also checks the persisted ack
-placeholder and absence of the original error, and runs separate seeded
-legacy config cases (oversized URL or filter), including terminal dedupe
-across restart and a bounded snapshot repair control.
+placeholder and absence of the original error, checks fresh `0600`
+creation under umask `022`, and checks `0644` append rejection without
+mutation. The fresh-store smoke also tests `0644` rejection for event and
+ack replays and worker polls. With ID 1 already acked in both queues and a
+webhook configured, `0200` makes storage-backed routes return `500`
+without changing bytes. Restoring `0600` lets the same send and event
+produce pending ID 2 records using the existing state. The unprivileged
+CI run covers the OS-level write-only case; a local root run can bypass OS
+read permissions and only checks the application's mode guard. CI also
+runs separate seeded legacy config cases (oversized URL or filter),
+including terminal dedupe across restart and a bounded snapshot repair
+control. CI repairs legacy fixture permissions with `chmod 600` before
+starting the shell.
+
+A Linux test-only `LD_PRELOAD` shim injects file and parent sync errors.
+Smoke checks that a failed event or ACK append can leave one visible
+record, that replay still fails after restart while sync is faulted,
+and that retry recovers without a second append. It also checks that
+appends fail closed on unsupported parent flushes. This is sync-error
+injection, not a crash or power-loss test.
 
 Verified 2026-12-27 locally (slice 0–2, x86_64, Blood 0.0.24 release
 tarball, SHA256 checked): `blood check` ok, release binary
