@@ -136,7 +136,22 @@ unbounded stored string (send/status jid, webhook url/events_csv,
 status sidecar name), oversized → 400 without clobbering stored
 config/status; ack error >512 B stored as a placeholder rather than
 rejected (poison-ack avoidance; sidecar truncates to 300 already).
-Smoke covers each cap + unclobbered state + oversized-error ack.
-No protocol/live change; gates unchanged (never Kira, wacall OFF,
+Smoke covers each cap, unclobbered state, and the persisted placeholder
+with no original 600-byte error in JSONL (GOWA-S4-02).
+
+Legacy JSONL policy (F-LEGACY-BOUNDS): no in-place rewrite and no URL
+truncation. A latest config with `url` >2048 B or `events_csv` >1024 B
+produces a terminal event (`legacy_webhook_config_oversized`, empty URL
+snapshot, explicit 202 response); neither branch creates a delivery.
+Repair of a delivery-less pending event with an oversized original URL
+appends an `event_disposition` (`legacy_webhook_url_oversized`), reports
+explicit 200 dedupe, and preserves the original record and identity.
+Terminal retries remain deduped after restart/replacement; a bounded
+original snapshot still repairs. Already-recorded deliveries are not
+rewritten or quarantined. CI seeds each legacy config case independently
+and checks responses, persisted dispositions, preserved record bytes,
+and that only the bounded control/fresh deliveries are appended.
+
+No live change; gates unchanged (never Kira, wacall OFF,
 live GOWA/wac untouched, deploy/publish = Rizky). bsqlite probe and
 slice-4 shadow on a sacrificial number remain later, separate slices.

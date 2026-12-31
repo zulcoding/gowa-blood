@@ -31,15 +31,47 @@ jobs:
           /tmp/blood/blood pkg lock
           /tmp/blood/blood check
           /tmp/blood/blood build --release --opt 3 -o gowa-blood
-      - name: Smoke (fake sidecar)
+      - name: Smoke (fake sidecar, fresh and legacy JSONL)
+        timeout-minutes: 5
         run: |
           python3 -m py_compile smoke.py
-          rm -f /tmp/gowa-blood.jsonl
-          GOWA_BLOOD_DATA=/tmp/gowa-blood.jsonl ./gowa-blood &
-          echo $! > /tmp/gowa-blood.pid
-          sleep 1
-          python3 smoke.py http://127.0.0.1:18120 dummy-token
-          kill "$(cat /tmp/gowa-blood.pid)"
+          store_dir=$(mktemp -d)
+          pid=
+          stop_shell() {
+            if [ -n "$pid" ]; then
+              kill "$pid" 2>/dev/null || true
+              wait "$pid" || true
+              pid=
+            fi
+          }
+          trap 'stop_shell; rm -rf -- "$store_dir"' EXIT
+          start_shell() {
+            GOWA_BLOOD_DATA="$1" ./gowa-blood &
+            pid=$!
+            for i in {1..50}; do
+              kill -0 "$pid"
+              if curl --fail --silent --max-time 1 http://127.0.0.1:18120/healthz >/dev/null; then
+                return 0
+              fi
+              sleep 0.1
+            done
+            echo 'gowa-blood did not become ready' >&2
+            return 1
+          }
+          start_shell "$store_dir/fresh.jsonl"
+          python3 smoke.py --store "$store_dir/fresh.jsonl"
+          stop_shell
+
+          for field in url events_csv; do
+            store="$store_dir/legacy-$field.jsonl"
+            python3 smoke.py --store "$store" --legacy "$field" --seed
+            start_shell "$store"
+            python3 smoke.py --store "$store" --legacy "$field"
+            stop_shell
+            start_shell "$store"
+            python3 smoke.py --store "$store" --legacy "$field" --retry
+            stop_shell
+          done
       - uses: actions/setup-go@v5
         with:
           go-version-file: sidecar/go.mod

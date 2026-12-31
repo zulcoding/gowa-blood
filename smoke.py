@@ -1,18 +1,33 @@
 """Smoke for gowa-blood skeleton + fake sidecar. Stdlib only.
 
-Usage: python3 smoke.py [base_url] [token]
+Usage: python3 smoke.py [base_url] [token] [--store PATH]
 Acts as: API client, fake whatsmeow sidecar (status/event/outbox poll),
 and verifies HMAC-SHA256 signature recorded for webhook delivery.
+--store enables on-disk checks; CI always supplies it.
 """
+import argparse
 import hashlib
 import hmac
 import json
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 
-BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:18120"
-TOKEN = sys.argv[2] if len(sys.argv) > 2 else "dummy-token"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("base_url", nargs="?", default="http://127.0.0.1:18120")
+parser.add_argument("token", nargs="?", default="dummy-token")
+parser.add_argument("--store", type=Path, help="test shell's JSONL file")
+parser.add_argument("--legacy", choices=("url", "events_csv"))
+phase = parser.add_mutually_exclusive_group()
+phase.add_argument("--seed", action="store_true", help="create the legacy fixture and exit")
+phase.add_argument("--retry", action="store_true", help="check terminal replay after restart")
+args = parser.parse_args()
+if (args.legacy and not args.store) or ((args.seed or args.retry) and not args.legacy):
+    parser.error("--legacy requires --store; --seed/--retry require --legacy")
+
+BASE = args.base_url
+TOKEN = args.token
 SECRET = "dummy-webhook-secret"
 passed = 0
 
@@ -42,6 +57,92 @@ def check(name, cond, extra=""):
     passed += 1
     print(f"ok {name}")
 
+
+def stored_rows():
+    return [json.loads(line) for line in args.store.read_text(encoding="utf-8").splitlines()]
+
+
+def smoke_legacy(case):
+    url = "http://127.0.0.1:3003/api/webhook/gowa"
+    long_url = url + "/" + "x" * (2048 - len(url))  # exactly 2049 ASCII bytes
+    long_events = "message," + "x" * 1017  # 1025 bytes, still matches message
+    config_reason = "legacy_webhook_config_oversized"
+    repair_reason = "legacy_webhook_url_oversized"
+    new_id = "legacy-config-event"
+    pending_id = "legacy-pending"
+    control_id = "legacy-repairable"
+    rows = [
+        {"kind": "webhook_config", "url": long_url if case == "url" else url,
+         "events_csv": long_events if case == "events_csv" else "message"},
+        {"kind": "event", "event_id": pending_id, "event": "message", "jid": "test",
+         "disposition": "pending_delivery", "webhook_url": long_url, "payload": {"original": 1}},
+        {"kind": "event", "event_id": control_id, "event": "message", "jid": "test",
+         "disposition": "pending_delivery", "webhook_url": url + "/original",
+         "payload": {"original": 2}},
+    ]
+    seed = "".join(json.dumps(row) + "\n" for row in rows).encode("utf-8")
+    if args.seed:
+        with args.store.open("xb") as fixture:
+            fixture.write(seed)
+        return
+    check("legacy fixture bytes intact", args.store.read_bytes().startswith(seed))
+
+    def post_event(event_id, event="message"):
+        return call("POST", "/sidecar/event", {"event_id": event_id, "event": event,
+                                              "payload": {"retry": True}})
+
+    if not args.retry:
+        s, b = post_event(new_id)
+        check("legacy config reports terminal acceptance",
+              (s, b) == (202, {"accepted": True, "delivery": config_reason}), f"{s} {b}")
+        s, b = post_event(pending_id, "receipt")
+        check("legacy repair reports terminal dedupe",
+              (s, b) == (200, {"deduped": True, "delivery": repair_reason}), f"{s} {b}")
+        s, b = call("GET", "/sidecar/deliveries")
+        check("no legacy delivery pending", (s, b) == (200, []), f"{s} {b}")
+        check("no legacy delivery stored", not any(r["kind"] == "delivery" for r in stored_rows()))
+        check("legacy fixture bytes unchanged", args.store.read_bytes().startswith(seed))
+
+        s, b = call("POST", "/webhook/config", {"url": url, "events_csv": "message"})
+        check("bounded replacement config accepted", (s, b) == (200, {"url": url, "events_csv": "message"}))
+        s, b = post_event(control_id, "receipt")
+        check("bounded legacy snapshot still repairs", (s, b) == (202, {"accepted": True,
+              "delivery_id": 1, "repaired": True}), f"{s} {b}")
+        s, b = post_event("legacy-fresh")
+        check("new identity delivers after config replacement",
+              (s, b) == (202, {"accepted": True, "delivery_id": 2}), f"{s} {b}")
+
+    before = args.store.read_bytes()
+    for event_id, reason in ((new_id, config_reason), (pending_id, repair_reason)):
+        s, b = post_event(event_id)
+        check(f"{event_id} remains terminal after config replacement",
+              (s, b) == (200, {"deduped": True, "delivery": reason}), f"{s} {b}")
+    check("terminal dedupe does not append", args.store.read_bytes() == before)
+
+    records = stored_rows()
+    check("legacy event identity preserved", [r for r in records if r["kind"] == "event"
+          and r.get("event_id") == pending_id] == [rows[1]])
+    check("legacy repair disposition persisted once", [r for r in records
+          if r["kind"] == "event_disposition"] == [
+              {"kind": "event_disposition", "event_id": pending_id, "disposition": repair_reason}
+          ])
+    check("legacy config disposition persisted without copying URL", [r for r in records
+          if r["kind"] == "event" and r.get("event_id") == new_id] == [
+              {"kind": "event", "event_id": new_id, "event": "message", "jid": "",
+               "disposition": config_reason, "webhook_url": "", "payload": {"retry": True}}
+          ])
+    deliveries = [r for r in records if r["kind"] == "delivery"]
+    check("only bounded deliveries stored", [(r["event_id"], r["event"], r["url"], r["payload"])
+          for r in deliveries] == [(control_id, "message", url + "/original", {"original": 2}),
+                                    ("legacy-fresh", "message", url, {"retry": True})])
+
+
+if args.legacy:
+    smoke_legacy(args.legacy)
+    if not args.seed:
+        label = "restart" if args.retry else "migration"
+        print(f"SMOKE PASS legacy {args.legacy} {label}: {passed} checks")
+    sys.exit(0)
 
 s, b = call("GET", "/healthz", token=None)
 check("healthz no auth", s == 200 and b.get("service") == "gowa-blood", f"{s} {b}")
@@ -238,11 +339,21 @@ check("status unclobbered", b["jid"].startswith("628000")
 s, b = call("POST", "/send/text", {"jid": "628111@s.whatsapp.net", "text": "ackcap"})
 check("send queued ackcap", s == 202 and b["queued"], f"{s} {b}")
 ack_id = b["id"]
+original_error = "e" * 600
 s, b = call("POST", "/sidecar/outbox/ack",
-            {"id": ack_id, "ok": False, "error": "e" * 600})
+            {"id": ack_id, "ok": False, "error": original_error})
 check("ack oversized error still acks", s == 200 and b.get("acked") is True,
       f"{s} {b}")
 s, b = call("GET", "/sidecar/outbox")
 check("outbox empty after oversized-error ack", s == 200 and b == [], f"{s} {b}")
+if args.store:
+    acks = [r for r in stored_rows() if r["kind"] == "outbox_ack" and r["id"] == ack_id]
+    check("oversized-error ack placeholder persisted", acks == [
+        {"kind": "outbox_ack", "id": ack_id, "ok": False, "attempts": 0,
+         "error": "error truncated (too long)"}
+    ])
+    check("original 600-byte error absent from JSONL", original_error.encode() not in args.store.read_bytes())
+else:
+    print("NOT RUN: persisted ack checks (pass --store PATH)")
 
 print(f"SMOKE PASS {passed} checks")
